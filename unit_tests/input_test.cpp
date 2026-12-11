@@ -50,7 +50,7 @@ TEST (InputTest, Constructor){
   EXPECT_DOUBLE_EQ( in.settingsPtr->dt, 0.03 );
   EXPECT_DOUBLE_EQ( in.settingsPtr->hT, 0.5 );
   EXPECT_DOUBLE_EQ( in.settingsPtr->hEta, 0.5 );
-  EXPECT_EQ( in.settingsPtr->kernel_type, "quartic_spline" );
+  EXPECT_EQ( in.settingsPtr->kernel_type, "cubic_spline" );
   EXPECT_DOUBLE_EQ( in.settingsPtr->e_cutoff, .1 );
   EXPECT_TRUE( in.settingsPtr->buffer_event );
   EXPECT_TRUE (in.settingsPtr->circular_buffer);
@@ -146,7 +146,7 @@ parameters:
   dt: 0.03 # time-step of the simulation in fm/c
   h_T:  0.500000  # Smothing parameter inside kernel, in the transverse direction (in fm)
   h_eta:  0.500000  # Smothing parameter inside kernel in the longitudinal direction
-  kernel_type: "quartic_spline" # Kernel type. Possible values are: ["cubic_spline"]
+  kernel_type: "cubic_spline" # Kernel type
   energy_cutoff: 0.1 # GeV/fm^3 - Particles with less than this energy will be deleted before starting the evolution
   buffer_particles:
     enabled: true # Set to true to include buffer particles. May help stability.
@@ -226,6 +226,7 @@ const std::string bulk_mode = R"(mode: "cs2_dependent")";
 const std::string diffusion_mode = R"(      mode: "disabled" # optional block)";
 const std::string source_type = R"(    type: "disabled" # optional block)";
 const std::string output_line = R"(  print_conservation_state: true # optional block)";
+const std::string kernel_line = R"(  kernel_type: "cubic_spline" # Kernel type)";
 
 } // namespace
 
@@ -320,6 +321,16 @@ const std::vector<ModeSetting> mode_settings = {
    {"default", "constant", "DNMR", "interpolate", "cs2_dependent"}},
   {"hydro.viscous_parameters.bulk.relaxation_mode", "relaxation_mode: \"default\"\n",
    "relaxation_mode: \"%\"\n", {"default", "DNMR"}},
+  {"parameters.kernel_type", kernel_line, R"(  kernel_type: "%")",
+   {"cubic_spline", "quintic_spline", "wendland_c2", "wendland_c4", "wendland_c6"}},
+  {"parameters.kernel_correction", kernel_line, kernel_line + "\n" + R"(  kernel_correction: "%")",
+   {"none", "shepard"}},
+  {"parameters.smoothing_length_mode", kernel_line, kernel_line + "\n" + R"(  smoothing_length_mode: "%")",
+   {"constant", "adaptive"}},
+  {"parameters.neighbor_backend", kernel_line, kernel_line + "\n" + R"(  neighbor_backend: "%")",
+   {"verlet", "per_particle"}},
+  {"parameters.variable_h_conservation", kernel_line, kernel_line + "\n" + R"(  variable_h_conservation: "%")",
+   {"symmetric", "gradh"}},
 };
 
 std::string with_mode(const ModeSetting& m, const std::string& value){

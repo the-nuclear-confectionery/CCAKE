@@ -290,16 +290,13 @@ bool cc::Input::decode_settings(const YAML::Node& node){
     // map kernel_type string -> integer code (settings::kernel_id == ccake::KernelType)
     {
       const std::string& kt = settingsPtr->kernel_type;
+      require_known("parameters.kernel_type", kt,
+                    {"cubic_spline", "quintic_spline", "wendland_c2", "wendland_c4", "wendland_c6"});
       if      (kt == "cubic_spline")   settingsPtr->kernel_id = 0;
       else if (kt == "quintic_spline") settingsPtr->kernel_id = 1;
       else if (kt == "wendland_c2")    settingsPtr->kernel_id = 2;
       else if (kt == "wendland_c4")    settingsPtr->kernel_id = 3;
       else if (kt == "wendland_c6")    settingsPtr->kernel_id = 4;
-      else {
-        formatted_output::report("WARNING: unknown kernel_type '" + kt
-                                 + "'; falling back to cubic_spline.");
-        settingsPtr->kernel_id = 0;
-      }
     }
     // optional kernel consistency correction: none | shepard (0th-order Shepard density normalization)
     try {
@@ -309,9 +306,8 @@ bool cc::Input::decode_settings(const YAML::Node& node){
     }
     {
       const std::string& kc = settingsPtr->kernel_correction;
+      require_known("parameters.kernel_correction", kc, {"none", "shepard"});
       settingsPtr->use_shepard = (kc == "shepard");
-      if (kc != "none" && kc != "shepard")
-        formatted_output::report("WARNING: unknown kernel_correction '" + kc + "'; using none.");
     }
 
     try {
@@ -373,6 +369,14 @@ bool cc::Input::decode_settings(const YAML::Node& node){
     } catch (...) {
       settingsPtr->h_max = cc::defaults::h_max;
     }
+    // The code tests these against one value each ("constant", "per_particle",
+    // "gradh"), so any other spelling would silently select the other branch.
+    require_known("parameters.smoothing_length_mode", settingsPtr->smoothing_length_mode,
+                  {"constant", "adaptive"});
+    require_known("parameters.neighbor_backend", settingsPtr->neighbor_backend,
+                  {"verlet", "per_particle"});
+    require_known("parameters.variable_h_conservation", settingsPtr->variable_h_conservation,
+                  {"symmetric", "gradh"});
     if ( settingsPtr->smoothing_length_mode != "constant" )
       formatted_output::report("Adaptive smoothing length enabled (mode="
         + settingsPtr->smoothing_length_mode + ", backend="
