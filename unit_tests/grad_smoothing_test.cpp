@@ -69,6 +69,7 @@ TEST(GradSmoothingTest, Smooth2D){
     sysPtr->particles[2].thermo.p = 1.5;
     sysPtr->particles[3].thermo.p = 2.5;
 
+    kernel_reference::seed_smoothing_lengths(*sysPtr, *settingsPtr);
     sysPtr->allocate_cabana_particles();
     sysPtr->reset_neighbour_list();    
     ws.smooth_all_particle_gradients(1.);
@@ -195,6 +196,7 @@ TYPED_TEST(GradientDimensions, pressure_and_velocity_gradients_are_sph_sums){
         sysPtr->particles[a].thermo.p = pressure[a];
     }
     ccake::SPHWorkstation<D, ccake::EoM_default> ws(settingsPtr, sysPtr);
+    kernel_reference::seed_smoothing_lengths(*sysPtr, *settingsPtr);
     sysPtr->allocate_cabana_particles();
     ws.calculate_gamma_and_velocities();
     sysPtr->reset_neighbour_list();
@@ -256,6 +258,7 @@ TEST(GradientFactorized3D, pressure_gradient_uses_the_product_kernel){
         sysPtr->particles[a].thermo.p = pressure[a];
     }
     ccake::SPHWorkstation<3, ccake::EoM_default> ws(settingsPtr, sysPtr);
+    kernel_reference::seed_smoothing_lengths(*sysPtr, *settingsPtr);
     sysPtr->allocate_cabana_particles();
     ws.calculate_gamma_and_velocities();
     sysPtr->reset_neighbour_list();

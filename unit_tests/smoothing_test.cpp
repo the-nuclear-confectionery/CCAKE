@@ -59,6 +59,7 @@ TEST(SmoothingTest, Smooth2D){
         sysPtr->particles[i].extensive.rhoS = 4;
     }
     
+    kernel_reference::seed_smoothing_lengths(*sysPtr, *settingsPtr);
     sysPtr->allocate_cabana_particles();
     sysPtr->reset_neighbour_list();    
     ws.smooth_all_particle_fields(1.);
@@ -215,6 +216,7 @@ TEST(SmoothingTest, RestFrameDensitiesDivideByGammaTau){
         sysPtr->particles[i].extensive.rhoQ = 3;
         sysPtr->particles[i].extensive.rhoS = 4;
     }
+    kernel_reference::seed_smoothing_lengths(*sysPtr, *settingsPtr);
     sysPtr->allocate_cabana_particles();
     ws.calculate_gamma_and_velocities();
     sysPtr->reset_neighbour_list();
@@ -319,6 +321,7 @@ TYPED_TEST(SmoothingDimensions, densities_are_kernel_sums_divided_by_gamma_tau){
     auto settingsPtr = smoothing_settings();
     auto sysPtr = moving_particles<D>(settingsPtr, tau);
     ccake::SPHWorkstation<D, ccake::EoM_default> ws(settingsPtr, sysPtr);
+    kernel_reference::seed_smoothing_lengths(*sysPtr, *settingsPtr);
     sysPtr->allocate_cabana_particles();
     ws.calculate_gamma_and_velocities();
     sysPtr->reset_neighbour_list();
@@ -367,6 +370,7 @@ TEST(SmoothingFactorized3D, densities_are_products_of_transverse_and_longitudina
     settingsPtr->hEta = h_eta;
     auto sysPtr = moving_particles<3>(settingsPtr, tau);
     ccake::SPHWorkstation<3, ccake::EoM_default> ws(settingsPtr, sysPtr);
+    kernel_reference::seed_smoothing_lengths(*sysPtr, *settingsPtr);
     sysPtr->allocate_cabana_particles();
     ws.calculate_gamma_and_velocities();
     sysPtr->reset_neighbour_list();
@@ -418,6 +422,7 @@ Neighbours factorized_sums(const std::vector<std::array<double,3>>& positions,
     sysPtr->n_particles = (int) positions.size();
     sysPtr->t = 1.;
     ccake::SPHWorkstation<3, ccake::EoM_default> ws(settingsPtr, sysPtr);
+    kernel_reference::seed_smoothing_lengths(*sysPtr, *settingsPtr);
     sysPtr->allocate_cabana_particles();
     sysPtr->reset_neighbour_list();
     ws.smooth_all_particle_fields(1.);

@@ -28,6 +28,16 @@ inline double fprime(double q){
 inline double W(int D, double r, double h){ return sigma(D)/std::pow(h, D)*f(r/h); }
 inline double dW(int D, double r, double h){ return sigma(D)/std::pow(h, D+1)*fprime(r/h); }
 
+/// Particles made by hand in a test skip SPHWorkstation::initialize_hydro, which
+/// starts every particle at the global smoothing lengths (hT, hEta); do the same here.
+template <class System, class Settings>
+void seed_smoothing_lengths(System& system, const Settings& settings){
+  for (auto& p : system.particles){
+    p.hydro.h = settings.hT;
+    p.hydro.h_eta = settings.hEta;
+  }
+}
+
 } // namespace kernel_reference
 
 #endif

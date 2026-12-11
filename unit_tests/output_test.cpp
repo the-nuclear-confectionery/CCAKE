@@ -88,6 +88,12 @@ std::vector<std::string> write_and_read_snapshot(const double r[3], const double
         device_hydro_scalar.access(is, ia, cc::hydro_info::inverse_reynolds_diffusion_B) = 0.48;
         device_hydro_scalar.access(is, ia, cc::hydro_info::inverse_reynolds_diffusion_S) = 0.49;
         device_hydro_scalar.access(is, ia, cc::hydro_info::inverse_reynolds_diffusion_Q) = 0.51;
+        device_hydro_scalar.access(is, ia, cc::hydro_info::h) = 0.52;
+        device_hydro_scalar.access(is, ia, cc::hydro_info::sigma) = 0.53;
+        device_hydro_scalar.access(is, ia, cc::hydro_info::sigma_lab) = 0.54;
+        device_btrack.access(is, ia) = 7;
+        device_hydro_scalar.access(is, ia, cc::hydro_info::shepard_gamma) = 0.56;
+        device_hydro_scalar.access(is, ia, cc::hydro_info::h_eta) = 0.57;
     }, "fill_fields");
     Kokkos::fence();
 
@@ -132,13 +138,18 @@ const std::vector<Column> diffusion_columns = {
     {40, 0.45}, {41, 0.46}, {42, 0.47}, {43, 0.48}, {44, 0.49}, {45, 0.51},
 };
 
+// Variable smoothing length: h, sigma, sigma_lab, neighbour count, Shepard sum, h_eta.
+const std::vector<Column> variable_h_columns = {
+    {46, 0.52}, {47, 0.53}, {48, 0.54}, {49, 7.}, {50, 0.56}, {51, 0.57},
+};
+
 } // namespace
 
-/// 2+1D: x, y in columns 2 and 3, u^x, u^y in 33 and 34; 46 columns in all.
+/// 2+1D: x, y in columns 2 and 3, u^x, u^y in 33 and 34; 52 columns in all.
 TEST(OutputLayout, system_state_2d){
     const double r[3] = {0.25, -0.5, 0.}, u[3] = {0.42, 0.43, 0.};
     const std::vector<std::string> tokens = write_and_read_snapshot<2>(r, u);
-    EXPECT_EQ(tokens.size(), 46u);
+    EXPECT_EQ(tokens.size(), 52u);
     expect_columns(tokens, common_columns);
     expect_columns(tokens, {{2, 0.25}, {3, -0.5}, {4, 0.}, {33, 0.42}, {34, 0.43}, {35, 0.}});
     ASSERT_GT(tokens.size(), 38u);
@@ -149,7 +160,7 @@ TEST(OutputLayout, system_state_2d){
 TEST(OutputLayout, system_state_3d){
     const double r[3] = {0.25, -0.5, 0.7}, u[3] = {0.42, 0.43, 0.05};
     const std::vector<std::string> tokens = write_and_read_snapshot<3>(r, u);
-    EXPECT_EQ(tokens.size(), 46u);
+    EXPECT_EQ(tokens.size(), 52u);
     expect_columns(tokens, common_columns);
     expect_columns(tokens, {{2, 0.25}, {3, -0.5}, {4, 0.7}, {33, 0.42}, {34, 0.43}, {35, 0.05}});
 }
@@ -160,7 +171,7 @@ TEST(OutputLayout, system_state_3d){
 TEST(OutputLayout, system_state_1d){
     const double r[3] = {0.7, 0., 0.}, u[3] = {0.05, 0., 0.};
     const std::vector<std::string> tokens = write_and_read_snapshot<1>(r, u);
-    EXPECT_EQ(tokens.size(), 46u);
+    EXPECT_EQ(tokens.size(), 52u);
     expect_columns(tokens, common_columns);
     expect_columns(tokens, {{2, 0.7}, {3, 0.}, {4, 0.}, {33, 0.05}, {34, 0.}, {35, 0.}});
 }
@@ -172,6 +183,13 @@ TEST(OutputLayout, diffusion_numbers_reach_the_snapshot){
     const double r[3] = {0.25, -0.5, 0.}, u[3] = {0.42, 0.43, 0.};
     const std::vector<std::string> tokens = write_and_read_snapshot<2>(r, u);
     expect_columns(tokens, diffusion_columns);
+}
+
+/// The variable-smoothing-length columns (46-51) reach the snapshot.
+TEST(OutputLayout, variable_h_columns_reach_the_snapshot){
+    const double r[3] = {0.25, -0.5, 0.}, u[3] = {0.42, 0.43, 0.};
+    const std::vector<std::string> tokens = write_and_read_snapshot<2>(r, u);
+    expect_columns(tokens, variable_h_columns);
 }
 
 //==============================================================================
