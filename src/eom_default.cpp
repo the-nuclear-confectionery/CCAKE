@@ -890,6 +890,13 @@ void EoM_default<D>::calculate_MRF_shear(std::shared_ptr<SystemState<D>> sysPtr,
   }
   //auxiliary metric variables
   milne::Vector<double,D> delta_i_eta = milne::delta_i_eta<D>();
+  // eta indicator for the FIXED 2x3 tensor layout used below (slot 2 == eta always).
+  // The (idir,jdir) loops run jdir up to 2, so indexing the D-component delta_i_eta
+  // with jdir is an out-of-bounds read for D<3 (UB: reads stack garbage; a NaN/Inf
+  // bit pattern there poisons F_domega/F_dsigma via 0*Inf=NaN -> F_extensive_shear
+  // -> shv -> GSL eigensolver abort). Same pattern as full_delta_i_eta in
+  // calculate_MRF_diffusion; bit-identical to delta_i_eta for D=3.
+  milne::Vector<double,3> full_delta_i_eta = milne::delta_i_eta<3>();
   milne::Vector<double,4> contra_metric_diag = milne::get_contra_metric_diagonal<3>(t);
 
   CREATE_VIEW(device_,sysPtr->cabana_particles);

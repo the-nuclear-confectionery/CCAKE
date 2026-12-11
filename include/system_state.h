@@ -110,6 +110,7 @@ class SystemState
     void copy_thermo_host_to_device();   ///< Partial copy: only thermo output fields (for online inverter)
     void initialize_linklist();
     void reset_neighbour_list();
+    double max_smoothing_length(); ///< largest per-particle h over all particles (adaptive-h)
 
     // check conserved quantities
     void conservation_entropy(bool first_iteration=false);

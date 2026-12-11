@@ -91,6 +91,15 @@ find_package(Kokkos REQUIRED)
 
 find_package(Cabana REQUIRED)
 
+# The variable-h feature needs Cabana >= 0.8.0 (per-particle radius VerletList).
+# If a newer Cabana is installed outside the conda env, its headers must be searched
+# BEFORE ${GSL/HDF5_INCLUDE_DIRS} (which point at the env include dir that may also
+# contain an older Cabana). Prepend the Cabana target's include dir to win that race.
+get_target_property(_CABANA_INC Cabana::Core INTERFACE_INCLUDE_DIRECTORIES)
+if(_CABANA_INC)
+  include_directories(BEFORE ${_CABANA_INC})
+endif()
+
 ###############################################################
 # add include directories
 include_directories(include)

@@ -197,6 +197,47 @@ bool cc::Input::decode_settings(const YAML::Node& node){
         node["initial_conditions"]["freezein"]["baryon_landau"].as<bool>();
     } catch (...) {}
 
+    // WVT glass (optional): build an adaptive WVT glass from the gridded IC in CCAKE
+    // (see include/wvt_glass.h). Unknown keys abort, so a typo cannot silently fall
+    // back to a default.
+    if ( node["initial_conditions"]["wvt"] )
+    {
+      const YAML::Node wvt_node = node["initial_conditions"]["wvt"];
+      const std::vector<std::string> known_keys = {
+        "enabled", "number_of_particles", "iterations", "tolerance", "eta_smooth",
+        "eta_stretch", "seed", "mu0", "softening_fraction",
+        "max_move", "output_file"};
+      for (const auto& entry : wvt_node)
+      {
+        const std::string key = entry.first.as<std::string>();
+        if (std::find(known_keys.begin(), known_keys.end(), key) == known_keys.end())
+        {
+          formatted_output::detail("ERROR: unknown key initial_conditions.wvt." + key);
+          return false;
+        }
+      }
+      ccake::wvt::GlassSettings& glass = settingsPtr->wvt_glass;
+      try {
+        if (wvt_node["enabled"])             settingsPtr->wvt_enabled  = wvt_node["enabled"].as<bool>();
+        if (wvt_node["number_of_particles"]) glass.number_of_particles = wvt_node["number_of_particles"].as<int>();
+        if (wvt_node["iterations"])          glass.iterations          = wvt_node["iterations"].as<int>();
+        if (wvt_node["tolerance"])           glass.tolerance           = wvt_node["tolerance"].as<double>();
+        if (wvt_node["eta_smooth"])          glass.eta_smooth          = wvt_node["eta_smooth"].as<double>();
+        glass.eta_stretch = wvt_node["eta_stretch"] ? wvt_node["eta_stretch"].as<double>() : -1.0;
+        if (wvt_node["seed"])                glass.seed                = wvt_node["seed"].as<unsigned>();
+        if (wvt_node["mu0"])                 glass.mu0                 = wvt_node["mu0"].as<double>();
+        if (wvt_node["softening_fraction"])  glass.softening_fraction  = wvt_node["softening_fraction"].as<double>();
+        if (wvt_node["max_move"])            glass.max_move            = wvt_node["max_move"].as<double>();
+        if (wvt_node["output_file"])         settingsPtr->wvt_output_file = wvt_node["output_file"].as<std::string>();
+      } catch (...) {
+        formatted_output::detail("ERROR: could not read initial_conditions.wvt (check the value types)");
+        return false;
+      }
+      if (settingsPtr->wvt_enabled)
+        formatted_output::report("WVT glass enabled: " + std::to_string(glass.number_of_particles)
+                                 + " particles, " + std::to_string(glass.iterations) + " iterations");
+    }
+
     //--------------------------------------------------------------------------
     //Parameters node
     try {
@@ -246,6 +287,32 @@ bool cc::Input::decode_settings(const YAML::Node& node){
       formatted_output::report("This is an optional parameter. Setting to default value.");
       settingsPtr->kernel_type = cc::defaults::kernel_type;
     }
+    // map kernel_type string -> integer code (settings::kernel_id == ccake::KernelType)
+    {
+      const std::string& kt = settingsPtr->kernel_type;
+      if      (kt == "cubic_spline")   settingsPtr->kernel_id = 0;
+      else if (kt == "quintic_spline") settingsPtr->kernel_id = 1;
+      else if (kt == "wendland_c2")    settingsPtr->kernel_id = 2;
+      else if (kt == "wendland_c4")    settingsPtr->kernel_id = 3;
+      else if (kt == "wendland_c6")    settingsPtr->kernel_id = 4;
+      else {
+        formatted_output::report("WARNING: unknown kernel_type '" + kt
+                                 + "'; falling back to cubic_spline.");
+        settingsPtr->kernel_id = 0;
+      }
+    }
+    // optional kernel consistency correction: none | shepard (0th-order Shepard density normalization)
+    try {
+      settingsPtr->kernel_correction = node["parameters"]["kernel_correction"].as<std::string>();
+    } catch (...) {
+      settingsPtr->kernel_correction = cc::defaults::kernel_correction;
+    }
+    {
+      const std::string& kc = settingsPtr->kernel_correction;
+      settingsPtr->use_shepard = (kc == "shepard");
+      if (kc != "none" && kc != "shepard")
+        formatted_output::report("WARNING: unknown kernel_correction '" + kc + "'; using none.");
+    }
 
     try {
       settingsPtr->factorized_kernel = node["parameters"]["factorized_kernel"].as<bool>();
@@ -260,6 +327,57 @@ bool cc::Input::decode_settings(const YAML::Node& node){
       formatted_output::report("This is an optional parameter. Setting to default value.");
       settingsPtr->e_cutoff = cc::defaults::e_cutoff;
     }
+
+    //--------------------------------------------------------------------------
+    // adaptive (variable) smoothing length settings (all optional)
+    try {
+      settingsPtr->smoothing_length_mode =
+          node["parameters"]["smoothing_length_mode"].as<std::string>();
+    } catch (...) {
+      settingsPtr->smoothing_length_mode = cc::defaults::smoothing_length_mode;
+    }
+    try {
+      settingsPtr->neighbor_backend =
+          node["parameters"]["neighbor_backend"].as<std::string>();
+    } catch (...) {
+      settingsPtr->neighbor_backend = cc::defaults::neighbor_backend;
+    }
+    try {
+      settingsPtr->variable_h_conservation =
+          node["parameters"]["variable_h_conservation"].as<std::string>();
+    } catch (...) {
+      settingsPtr->variable_h_conservation = cc::defaults::variable_h_conservation;
+    }
+    try {
+      settingsPtr->eta_h = node["parameters"]["eta_h"].as<double>();
+    } catch (...) {
+      settingsPtr->eta_h = cc::defaults::eta_h;
+    }
+    try {
+      settingsPtr->eta_h_eta = node["parameters"]["eta_h_eta"].as<double>();
+    } catch (...) {
+      settingsPtr->eta_h_eta = cc::defaults::eta_h_eta;
+    }
+    try {
+      settingsPtr->n_neigh_target = node["parameters"]["n_neigh_target"].as<int>();
+    } catch (...) {
+      settingsPtr->n_neigh_target = cc::defaults::n_neigh_target;
+    }
+    try {
+      settingsPtr->h_min = node["parameters"]["h_min"].as<double>();
+    } catch (...) {
+      settingsPtr->h_min = cc::defaults::h_min;
+    }
+    try {
+      settingsPtr->h_max = node["parameters"]["h_max"].as<double>();
+    } catch (...) {
+      settingsPtr->h_max = cc::defaults::h_max;
+    }
+    if ( settingsPtr->smoothing_length_mode != "constant" )
+      formatted_output::report("Adaptive smoothing length enabled (mode="
+        + settingsPtr->smoothing_length_mode + ", backend="
+        + settingsPtr->neighbor_backend + ", conservation="
+        + settingsPtr->variable_h_conservation + ")");
 
     //--------------------------------------------------------------------------
     //buffer_particles subnode

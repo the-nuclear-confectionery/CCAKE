@@ -149,7 +149,13 @@ void Output<D,TEOM>::print_system_state_to_txt()
         << p.hydro.knudsen_diffusion_Q         << " " //42
         << p.hydro.inverse_reynolds_diffusion_B << " " //43
         << p.hydro.inverse_reynolds_diffusion_S << " " //44
-        << p.hydro.inverse_reynolds_diffusion_Q << "\n"; //45
+        << p.hydro.inverse_reynolds_diffusion_Q << " " //45
+        << p.hydro.h << " " //46 per-particle smoothing length (adaptive-h)
+        << p.hydro.sigma << " " //47 SPH density (local rest frame)
+        << p.hydro.sigma_lab << " " //48 SPH number density (computational frame)
+        << p.btrack << " " //49 neighbour count
+        << p.hydro.shepard_gamma << " " //50 Shepard partition sum (1 unless kernel_correction=shepard)
+        << p.hydro.h_eta << "\n"; //51 per-particle longitudinal smoothing length (adaptive-h; == hEta unless eta_h_eta>0)
   }
 
   out << std::flush;

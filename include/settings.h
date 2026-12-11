@@ -8,6 +8,7 @@
 
 #include "constants.h"
 #include "formatted_output.h"
+#include "wvt_glass.h"
 
 using std::string;
 namespace fs = std::filesystem;
@@ -102,18 +103,43 @@ class Settings
                                            ///< rest density) instead of the flux-matched
                                            ///< j_a^tau/gamma. Keeps freeze-in energy/flow.
 
+    // WVT glass (initial_conditions.wvt): resample the gridded "ccake"/"freezein" IC
+    // onto an adaptive WVT glass before it is read (include/wvt_glass.h).
+    bool   wvt_enabled = false;          ///< build the glass in CCAKE
+    ccake::wvt::GlassSettings wvt_glass; ///< eta_stretch <= 0: eta_h/eta_h_eta (factorized) or 1
+    string wvt_output_file = "";         ///< optional: write the glass as a CCAKE IC file
+
     //------------------------------------
     // simulations parameters
     double dt                   = 0.0;   ///< size of timestep
     double hT                   = 0.0;   ///< SPH kernel scale in transverse direction [fm]
     double hEta                 = 0.0;   ///< SPH kernel scale in longitudinal direction
     int rk_order                = 2;     /// Runge-Kutta order
-    std::string kernel_type     = "";    ///< Which SPH kernel to use (cubic, quartic, quintic).
-                                         ///  Currently only cubic is supported
+    std::string kernel_type     = "";    ///< SPH kernel name: cubic_spline | quintic_spline | wendland_c2/c4/c6.
+    int         kernel_id       = 0;     ///< numeric code for kernel_type (== ccake::KernelType), set in input.cpp
+    std::string kernel_correction = "none"; ///< none | shepard (0th-order Shepard density normalization)
+    bool        use_shepard     = false; ///< 0th-order Shepard density normalization (set from kernel_correction)
                                          //TODO: Implement other kernels
     bool factorized_kernel      = false; ///< Use W_2D(r_perp,hT)*W_1D(deta,hEta) for D=3 SPH kernel
     double e_cutoff              = 0.0;  ///< energy density below which
                                          ///particles are removed [GeV/fm^3]
+
+    //------------------------------------
+    // adaptive (variable) smoothing length
+    string smoothing_length_mode = "constant"; ///< "constant" (global hT) or
+                                         ///  "adaptive" (per-particle h_i)
+    string neighbor_backend      = "verlet";   ///< neighbour search backend:
+                                         ///  "verlet" (single 2*max(h) cutoff) |
+                                         ///  "per_particle" (each particle searches its own 2*h_i)
+    string variable_h_conservation = "symmetric"; ///< adaptive-h conservation:
+                                         ///  "symmetric" (half-averaged kernel)
+                                         ///  or "gradh" (Springel-Hernquist Omega)
+    double eta_h                 = 1.3;  ///< transverse smoothing scale: h_i = eta_h*(nu_i/sigma_i)^(1/D)
+    double eta_h_eta             = 0.0;  ///< longitudinal smoothing scale: h_eta_i = eta_h_eta*(nu_i/sigma_i)^(1/D);
+                                         ///  0 => keep the fixed global hEta (backward-compatible)
+    int    n_neigh_target        = 20;   ///< target neighbour count (diagnostic/calibration)
+    double h_min                 = 0.0;  ///< floor on adaptive h (0 => auto from hT)
+    double h_max                 = 0.0;  ///< ceiling on adaptive h (0 => auto from hT)
 
     //------------------------------------
     // buffer particles settings
