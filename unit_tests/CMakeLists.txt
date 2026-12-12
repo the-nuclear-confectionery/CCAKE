@@ -111,7 +111,7 @@ foreach(_threads 1 4)
            COMMAND wvt_glass_test --gtest_filter=WvtGlassThreads.*
            WORKING_DIRECTORY ${_wvt_dir})
   set_tests_properties(WvtGlassThreads.write_with_${_threads}_threads PROPERTIES
-    LABELS unit TIMEOUT 300 RESOURCE_LOCK wvt_glass_threads
+    LABELS unit RESOURCE_LOCK wvt_glass_threads   # no TIMEOUT: the run's --timeout applies
     ENVIRONMENT "OMP_NUM_THREADS=${_threads};CCAKE_WVT_GLASS_OUT=glass_${_threads}_threads.dat"
     FIXTURES_SETUP wvt_glass_threads)
 endforeach()

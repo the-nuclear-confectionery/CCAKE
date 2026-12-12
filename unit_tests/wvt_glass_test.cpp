@@ -186,8 +186,8 @@ TEST(WvtGlassThreads, write_a_glass_for_the_thread_check)
   const char* out = std::getenv("CCAKE_WVT_GLASS_OUT");
   if (out == nullptr) GTEST_SKIP() << "CCAKE_WVT_GLASS_OUT is not set";
   GlassSettings settings = small_glass(13);
-  settings.number_of_particles = 2000;
-  settings.iterations = 40;
+  settings.number_of_particles = 1000;  // cheap enough for the coverage build (-O0), enough work per thread
+  settings.iterations = 20;
   ccake::wvt::write_glass(out, ccake::wvt::make_glass(write_source(3), settings));
 }
 
