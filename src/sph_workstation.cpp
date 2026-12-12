@@ -338,7 +338,24 @@ void SPHWorkstation<D, TEOM>::initialize_entropy_and_charge_densities()
   // loop over all particles
   CREATE_VIEW(device_, systemPtr->cabana_particles);
   //calculate initial volumes
-  calculate_intial_sigma(t0);
+  if ( settingsPtr->smoothing_length_mode == "constant" ) {
+    calculate_intial_sigma(t0);
+  } else {
+    // adaptive h: iterate sigma_lab <-> h to self-consistency. h is seeded at hT
+    // in process_initial_conditions; each pass rebuilds the neighbour list with the
+    // current h, recomputes sigma_lab, then sets h = eta_h*(nu/sigma_lab)^(1/D).
+    const int n_h_iter = 12;
+    for (int iter = 0; iter < n_h_iter; ++iter) {
+      systemPtr->reset_neighbour_list();
+      calculate_intial_sigma(t0);
+      update_smoothing_lengths();
+    }
+    // final sigma_lab/sigma consistent with the converged h (used just below to
+    // normalize the extensive densities)
+    systemPtr->reset_neighbour_list();
+    calculate_intial_sigma(t0);
+    formatted_output::detail("adaptive-h initialized (self-consistent sigma<->h)");
+  }
 
   auto init_particles = KOKKOS_LAMBDA(const int iparticle)
   {
@@ -502,9 +519,14 @@ void SPHWorkstation<D, TEOM>::smooth_all_particle_fields(double time_squared)
   CREATE_VIEW(device_, systemPtr->cabana_particles);
   auto simd_policy = Cabana::SimdPolicy<VECTOR_LENGTH,ExecutionSpace>(0, systemPtr->cabana_particles.size());
   double hT = settingsPtr->hT;
-  double hEta = settingsPtr->hEta;
+  // (longitudinal smoothing is now per-particle: read hydro_info::h_eta inside the lambdas)
   double t = systemPtr->t;
   bool factorized = (D == 3) && settingsPtr->factorized_kernel;
+  const ccake::KernelType kt = static_cast<ccake::KernelType>(settingsPtr->kernel_id);
+  // grad-h mode: also accumulate dsigma_lab/dh so we can form the Springel-Hernquist
+  // Omega = 1 + (h/(D*sigma))*dsigma/dh used to make the pressure force conservative.
+  bool gradh = (settingsPtr->smoothing_length_mode != "constant")
+            && (settingsPtr->variable_h_conservation == "gradh");
 
   //creating outfile to for kernal function output
   /*ofstream outfile;
@@ -513,16 +535,24 @@ void SPHWorkstation<D, TEOM>::smooth_all_particle_fields(double time_squared)
 
   //Reset smoothed fields. Initializes using the contribution of the particle to the density evaluated
   //on top of itself because the loop over the neighbour particles does not include the particle itself.
-  double zero[D] = {};
-  double kern0 = factorized ? SPHkernel<D>::kernel(zero, zero, hT, hEta) : SPHkernel<D>::kernel(0.0, hT);
-
+  //With adaptive h the self-contribution W(0,h_i) is per-particle; in constant mode h_i==hT so this
+  //is bit-identical to the previous global kern0.
   auto reset_fields = KOKKOS_LAMBDA(const int is, const int ia) //First index for loop over struct, second for loop over array
   {
+    double zero[D] = {};
+    double h_i = device_hydro_scalar.access(is, ia, hydro_info::h);
+    double h_eta_i = device_hydro_scalar.access(is, ia, hydro_info::h_eta);
+    double kern0 = factorized ? SPHkernel<D>::kernel(zero, zero, h_i, h_eta_i, kt) : SPHkernel<D>::kernel(0.0, h_i, kt);
     device_smoothed.access(is, ia, densities_info::s)     = device_sph_mass.access(is, ia, densities_info::s)*   device_extensive.access(is, ia, densities_info::s)*kern0;
     device_smoothed.access(is, ia, densities_info::rhoB)  = device_sph_mass.access(is, ia, densities_info::rhoB)*device_extensive.access(is, ia, densities_info::rhoB)*kern0;
     device_smoothed.access(is, ia, densities_info::rhoQ)  = device_sph_mass.access(is, ia, densities_info::rhoQ)*device_extensive.access(is, ia, densities_info::rhoQ)*kern0;
     device_smoothed.access(is, ia, densities_info::rhoS)  = device_sph_mass.access(is, ia, densities_info::rhoS)*device_extensive.access(is, ia, densities_info::rhoS)*kern0;
     device_hydro_scalar.access(is, ia, hydro_info::sigma_lab) = device_sph_mass.access(is, ia, densities_info::s)*kern0;
+    if (gradh) // self-contribution to the grad-h smoothing-length derivative (r=0)
+      device_hydro_scalar.access(is, ia, hydro_info::dsigma_dh) =
+          device_sph_mass.access(is, ia, densities_info::s)*
+          ( factorized ? SPHkernel<D>::dWdh(zero, zero, h_i, h_eta_i, kt)
+                       : SPHkernel<D>::dWdh(0.0, h_i, kt) );
   };
   Cabana::simd_parallel_for( simd_policy, reset_fields, "reset_fields" );
   Kokkos::fence();
@@ -533,7 +563,10 @@ void SPHWorkstation<D, TEOM>::smooth_all_particle_fields(double time_squared)
       r1[idir] = device_position(iparticle,idir);
       r2[idir] = device_position(jparticle,idir);
     }
-    double kern = factorized ? SPHkernel<D>::kernel(r1, r2, hT, hEta) : SPHkernel<D>::kernel(SPHkernel<D>::distance(r1, r2), hT);
+    // gather: particle iparticle accumulates its neighbours weighted by its own h_i
+    double h_i = device_hydro_scalar(iparticle, hydro_info::h);
+    double h_eta_i = device_hydro_scalar(iparticle, hydro_info::h_eta);
+    double kern = factorized ? SPHkernel<D>::kernel(r1, r2, h_i, h_eta_i, kt) : SPHkernel<D>::kernel(SPHkernel<D>::distance(r1, r2), h_i, kt);
 
     //outputting kernel function to the outfile "kernel_{hT}.dat"
     /*outfile << kern << distance << endl;
@@ -541,6 +574,11 @@ void SPHWorkstation<D, TEOM>::smooth_all_particle_fields(double time_squared)
 
     //Update sigma_lab (reference density)
     Kokkos::atomic_add( &device_hydro_scalar(iparticle, ccake::hydro_info::sigma_lab), device_sph_mass(jparticle, ccake::densities_info::s)*kern);
+    if (gradh) // grad-h smoothing-length derivative (factorized => hT dW/dhT + hEta dW/dhEta)
+      Kokkos::atomic_add( &device_hydro_scalar(iparticle, ccake::hydro_info::dsigma_dh),
+          device_sph_mass(jparticle, ccake::densities_info::s)*
+          ( factorized ? SPHkernel<D>::dWdh(r1, r2, h_i, h_eta_i, kt)
+                       : SPHkernel<D>::dWdh(SPHkernel<D>::distance(r1, r2), h_i, kt) ) );
     ////Update entropy density
     Kokkos::atomic_add( &device_smoothed(iparticle, ccake::densities_info::s),
                          device_sph_mass(jparticle, ccake::densities_info::s)*device_extensive(jparticle, ccake::densities_info::s)*kern);
@@ -553,11 +591,62 @@ void SPHWorkstation<D, TEOM>::smooth_all_particle_fields(double time_squared)
   };
 
   auto range_policy = Kokkos::RangePolicy<ExecutionSpace>(0, systemPtr->cabana_particles.size());
+  // SerialOpTag, NOT TeamOpTag -- this is a reproducibility requirement, not a style choice.
+  // TeamOpTag splits particle i's neighbour loop across the team via TeamThreadRange under a
+  // dynamically-scheduled TeamPolicy, so the atomic_adds above land in a thread-scheduling
+  // dependent order. Floating-point addition is not associative, so every run summed sigma_lab
+  // (and the gradients below) slightly differently: measured on 19.6 GeV evt_0001 at 25k, four
+  // 16-thread reps of one config diverged from tau=5.788 onward and one of the four blew up
+  // before writing its surface, while two 1-thread reps were bit-identical.
+  // SerialOpTag keeps the parallelism over particles (RangePolicy) and walks each particle's
+  // neighbours serially in fixed list order, which is deterministic: one thread owns particle i's
+  // accumulator, so the sum order is fixed. NOTE this is only half the fix: with per-particle
+  // radii the patched Cabana fill scatters cross-neighbours into other particles' rows, so the
+  // row ORDER is itself scheduling-dependent; SystemState::reset_neighbour_list sorts each CSR
+  // row after every build to canonicalize it (see the comment there for the measurements).
+  // The atomics are kept because they cost nothing once uncontended and guard against a future
+  // scatter-to-j kernel.
   Cabana::neighbor_parallel_for( range_policy, smooth_fields,
                                  systemPtr->neighbour_list, Cabana::FirstNeighborsTag(),
-                                 Cabana::TeamOpTag(), "smooth_fields_kernel");
+                                 Cabana::SerialOpTag(), "smooth_fields_kernel");
 
   Kokkos::fence();
+
+  // ---- 0th-order Shepard density normalization (kernel_correction = shepard | shepard_linear) ----
+  // gamma_a = sum_b (nu_b/sigma_lab_b) W_ab  (partition of unity: ->1 for a uniform distribution, <1
+  // near boundaries). The smoothed densities are divided by gamma_a below so the density estimate is
+  // exact for constant fields. Uses the RAW sigma_lab = sum nu W (Milne tau applied later in get_LRF).
+  const bool use_shepard = settingsPtr->use_shepard;
+  if (use_shepard) {
+    auto reset_gamma = KOKKOS_LAMBDA(const int is, const int ia){
+      double zero[D] = {};
+      double h_i   = device_hydro_scalar.access(is, ia, hydro_info::h);
+      double h_eta_i = device_hydro_scalar.access(is, ia, hydro_info::h_eta);
+      double sig_i = device_hydro_scalar.access(is, ia, hydro_info::sigma_lab);
+      double nu_i  = device_sph_mass.access(is, ia, densities_info::s);
+      double kern0 = factorized ? SPHkernel<D>::kernel(zero, zero, h_i, h_eta_i, kt)
+                                : SPHkernel<D>::kernel(0.0, h_i, kt);
+      device_hydro_scalar.access(is, ia, hydro_info::shepard_gamma) = (nu_i/sig_i)*kern0;
+    };
+    Cabana::simd_parallel_for( simd_policy, reset_gamma, "reset_gamma" );
+    Kokkos::fence();
+    auto smooth_gamma = KOKKOS_LAMBDA(const int iparticle, const int jparticle){
+      double r1[D], r2[D];
+      for (int idir=0; idir<D; ++idir){ r1[idir]=device_position(iparticle,idir); r2[idir]=device_position(jparticle,idir); }
+      double h_i  = device_hydro_scalar(iparticle, hydro_info::h);
+      double h_eta_i = device_hydro_scalar(iparticle, hydro_info::h_eta);
+      double kern = factorized ? SPHkernel<D>::kernel(r1, r2, h_i, h_eta_i, kt)
+                               : SPHkernel<D>::kernel(SPHkernel<D>::distance(r1, r2), h_i, kt);
+      double Vj = device_sph_mass(jparticle, ccake::densities_info::s)
+                  / device_hydro_scalar(jparticle, ccake::hydro_info::sigma_lab);
+      Kokkos::atomic_add( &device_hydro_scalar(iparticle, ccake::hydro_info::shepard_gamma), Vj*kern );
+    };
+    Cabana::neighbor_parallel_for( range_policy, smooth_gamma,
+                                   systemPtr->neighbour_list, Cabana::FirstNeighborsTag(),
+                                   Cabana::SerialOpTag(), "smooth_gamma_kernel");
+    Kokkos::fence();
+  }
+
   auto update_input_thermodynamics = KOKKOS_LAMBDA(const int is, const int ia){
     double s = device_smoothed.access(is, ia, densities_info::s);
     double rhoB = device_smoothed.access(is, ia, densities_info::rhoB);
@@ -565,6 +654,11 @@ void SPHWorkstation<D, TEOM>::smooth_all_particle_fields(double time_squared)
     double rhoQ = device_smoothed.access(is, ia, densities_info::rhoQ);
     double gamma = device_hydro_scalar.access(is, ia, hydro_info::gamma);
     double sigma_lab = device_hydro_scalar.access(is, ia, hydro_info::sigma_lab);
+    if (use_shepard) { // divide the (lab-frame) densities by the Shepard partition sum
+      double g = device_hydro_scalar.access(is, ia, hydro_info::shepard_gamma);
+      if (g > 1e-6) { double ig = 1.0/g; s*=ig; rhoB*=ig; rhoS*=ig; rhoQ*=ig; sigma_lab*=ig; }
+      device_hydro_scalar.access(is, ia, hydro_info::sigma_lab) = sigma_lab; // corrected: used by gradients & h-update
+    }
 
     double sigma  = TEOM<D>::get_LRF(sigma_lab, gamma, t);
     s = TEOM<D>::get_LRF(s, gamma, t);
@@ -572,6 +666,16 @@ void SPHWorkstation<D, TEOM>::smooth_all_particle_fields(double time_squared)
     rhoS = TEOM<D>::get_LRF(rhoS, gamma, t);
     rhoQ = TEOM<D>::get_LRF(rhoQ, gamma, t);
     device_hydro_scalar.access(is, ia, hydro_info::sigma) = sigma;
+    if (gradh) { // grad-h correction factor (uses the computational-frame gather density)
+      double h_i  = device_hydro_scalar.access(is, ia, hydro_info::h);
+      double dsdh = device_hydro_scalar.access(is, ia, hydro_info::dsigma_dh);
+      // factorized two-length: dsdh already carries the h-weights (= lambda*dsigma/dlambda),
+      // so Omega = 1 + dsdh/(D*sigma_lab). Single-length keeps the h_i weight here (unchanged).
+      double Omega = factorized ? (1.0 + dsdh/(static_cast<double>(D)*sigma_lab))
+                                : (1.0 + (h_i/(static_cast<double>(D)*sigma_lab))*dsdh);
+      if (Omega < 1e-2) Omega = 1e-2; // safety floor: keep 1/Omega finite in pathological cases
+      device_hydro_scalar.access(is, ia, hydro_info::Omega) = Omega;
+    }
     device_thermo.access(is, ia, thermo_info::s) = s;
     device_thermo.access(is, ia, thermo_info::rhoB) = rhoB;
     device_thermo.access(is, ia, thermo_info::rhoS) = rhoS;
@@ -579,6 +683,137 @@ void SPHWorkstation<D, TEOM>::smooth_all_particle_fields(double time_squared)
   };
   Cabana::simd_parallel_for( simd_policy, update_input_thermodynamics, "update_input_thermodynamics" );
   Kokkos::fence();
+
+  // VARH_DBG diagnostic: report the spread of the grad-h Omega and how many particles
+  // are pinned at the 1e-2 safety floor (1/Omega then amplifies every gradient by 100).
+  if ( gradh && std::getenv("VARH_DBG") )
+  {
+    double omin = 1e30, omax = -1e30;
+    long nfloor = 0, nlow = 0;
+    const int np = systemPtr->cabana_particles.size();
+    CREATE_VIEW(dbg_, systemPtr->cabana_particles);
+    Kokkos::parallel_reduce("dbg_omega_min", np,
+      KOKKOS_LAMBDA(const int i, double& m){ double o = dbg_hydro_scalar(i, hydro_info::Omega); if (o<m) m=o; },
+      Kokkos::Min<double>(omin));
+    Kokkos::parallel_reduce("dbg_omega_max", np,
+      KOKKOS_LAMBDA(const int i, double& m){ double o = dbg_hydro_scalar(i, hydro_info::Omega); if (o>m) m=o; },
+      Kokkos::Max<double>(omax));
+    Kokkos::parallel_reduce("dbg_omega_floor", np,
+      KOKKOS_LAMBDA(const int i, long& c){ if (dbg_hydro_scalar(i, hydro_info::Omega) <= 1.0000001e-2) ++c; }, nfloor);
+    Kokkos::parallel_reduce("dbg_omega_low", np,
+      KOKKOS_LAMBDA(const int i, long& c){ if (dbg_hydro_scalar(i, hydro_info::Omega) < 0.5) ++c; }, nlow);
+    Kokkos::fence();
+    std::cerr << "[omega] t=" << systemPtr->t << " min=" << omin << " max=" << omax
+              << " n(<0.5)=" << nlow << " n(at floor)=" << nfloor << " / " << np << std::endl;
+  }
+
+  // VARH_DBG diagnostic: track the extensive-entropy runaway. Prints the argmax particle of
+  // extensive.s each step with the fields needed to classify it (position, h, sigma_lab,
+  // neighbour count, Omega). The known failure mode is a dilute edge particle whose density
+  // estimate collapses; watching the argmax through time shows when it detaches and what its
+  // neighbourhood looked like when it did. Host-side reads of the slices are fine (CPU build).
+  if ( std::getenv("VARH_DBG") )
+  {
+    const int np = systemPtr->cabana_particles.size();
+    CREATE_VIEW(dbg_, systemPtr->cabana_particles);
+    Kokkos::MaxLoc<double,int>::value_type res;
+    Kokkos::parallel_reduce("dbg_runaway_argmax", np,
+      KOKKOS_LAMBDA(const int i, Kokkos::MaxLoc<double,int>::value_type& mv){
+        double s = dbg_extensive(i, densities_info::s);
+        if (s > mv.val) { mv.val = s; mv.loc = i; }
+      }, Kokkos::MaxLoc<double,int>(res));
+    Kokkos::fence();
+    const int ir = res.loc;
+    if (ir >= 0) {
+      std::cerr << "[runaway] t=" << systemPtr->t << " id=" << ir
+                << " s_ext=" << res.val << " r=(";
+      for (unsigned int idir = 0; idir < D; ++idir)
+        std::cerr << dbg_position(ir, idir) << (idir+1<D ? "," : ")");
+      std::cerr << " h=" << dbg_hydro_scalar(ir, hydro_info::h)
+                << " h_eta=" << dbg_hydro_scalar(ir, hydro_info::h_eta)
+                << " sigma_lab=" << dbg_hydro_scalar(ir, hydro_info::sigma_lab)
+                << " nbr=" << dbg_btrack(ir)
+                << " Omega=" << (gradh ? dbg_hydro_scalar(ir, hydro_info::Omega) : 1.0)
+                // thermo state is from the PREVIOUS thermodynamics update (phase 04 runs
+                // after this smoothing), so it lags the smoothed fields by one substep.
+                << " Frz=" << dbg_freeze(ir)
+                << " T=" << dbg_thermo(ir, thermo_info::T)*hbarc_MeVfm << "MeV"
+                << " e=" << dbg_thermo(ir, thermo_info::e)*hbarc_GeVfm << "GeV/fm3"
+                << " s_int=" << dbg_thermo(ir, thermo_info::s)
+                << " dsdt=" << dbg_d_dt_extensive(ir, densities_info::s)
+                << std::endl;
+    }
+  }
+
+  // VARH_WATCH diagnostic: per-step trace of specific particle indices (comma-separated
+  // in the env var, e.g. VARH_WATCH=12695,15722). Same lag caveat as [runaway]: thermo
+  // is from the previous phase-04 update. Used to establish the birth state (Frz at the
+  // first print) and history of the particles in a runaway's infection chain.
+  if ( const char* watch_env = std::getenv("VARH_WATCH") )
+  {
+    static std::vector<int> watch_ids;
+    static bool watch_parsed = false;
+    if (!watch_parsed) {
+      watch_parsed = true;
+      const char* p = watch_env; char* endp;
+      while (*p) {
+        long v = std::strtol(p, &endp, 10);
+        if (endp == p) break;
+        watch_ids.push_back(static_cast<int>(v));
+        p = (*endp == ',') ? endp + 1 : endp;
+      }
+    }
+    const int np = systemPtr->cabana_particles.size();
+    CREATE_VIEW(wch_, systemPtr->cabana_particles);
+    for (int iw : watch_ids) {
+      if (iw < 0 || iw >= np) continue;
+      std::cerr << "[watch] t=" << systemPtr->t << " id=" << iw
+                << " Frz=" << wch_freeze(iw)
+                << " s_ext=" << wch_extensive(iw, densities_info::s)
+                << " e=" << wch_thermo(iw, thermo_info::e)*hbarc_GeVfm
+                << " T=" << wch_thermo(iw, thermo_info::T)*hbarc_MeVfm
+                // viscous-source inputs (lagged one substep like the thermo): the expansion
+                // rate and the pi:grad-u contraction are what set the entropy production.
+                << " theta=" << wch_hydro_scalar(iw, hydro_info::theta)
+                << " shv_nabla_u=" << wch_hydro_scalar(iw, hydro_info::shv_nabla_u)
+                << " ext_bulk=" << wch_hydro_scalar(iw, hydro_info::extensive_bulk)
+                << " r=(";
+      for (unsigned int idir = 0; idir < D; ++idir)
+        std::cerr << wch_position(iw, idir) << (idir+1<D ? "," : ")");
+      std::cerr << std::endl;
+    }
+  }
+
+  // VARH_HASH diagnostic: exact bitwise fingerprint of the freshly smoothed fields. Paired with
+  // the neighbour-list hash in SystemState::reset_neighbour_list, this brackets the SPH gather:
+  // if the neighbour hash agrees across two runs but this one does not, the divergence is being
+  // introduced by the summation itself; if the neighbour hash already differs, it is upstream.
+  // Doubles are hashed by their exact bit pattern, so this catches last-bit differences that
+  // printed output rounds away. Combine is unsigned add (order-independent), as above.
+  if ( std::getenv("VARH_HASH") )
+  {
+    unsigned long long sig_hash = 0, s_hash = 0;
+    const int np = systemPtr->cabana_particles.size();
+    CREATE_VIEW(hsh_, systemPtr->cabana_particles);
+    auto bits = KOKKOS_LAMBDA(double d) -> unsigned long long {
+      union { double d; unsigned long long u; } c; c.d = d; return c.u;
+    };
+    Kokkos::parallel_reduce("varh_sigma_hash", np,
+      KOKKOS_LAMBDA(const int i, unsigned long long& acc){
+        unsigned long long h = bits(hsh_hydro_scalar(i, hydro_info::sigma_lab)) ^ (unsigned long long)(i+1);
+        h *= 1099511628211ULL; h ^= (h >> 29);
+        acc += h;
+      }, Kokkos::Sum<unsigned long long>(sig_hash));
+    Kokkos::parallel_reduce("varh_s_hash", np,
+      KOKKOS_LAMBDA(const int i, unsigned long long& acc){
+        unsigned long long h = bits(hsh_smoothed(i, densities_info::s)) ^ (unsigned long long)(i+1);
+        h *= 1099511628211ULL; h ^= (h >> 29);
+        acc += h;
+      }, Kokkos::Sum<unsigned long long>(s_hash));
+    Kokkos::fence();
+    std::cerr << "[hash] t=" << systemPtr->t << " sigma_lab=" << sig_hash
+              << " smoothed_s=" << s_hash << std::endl;
+  }
 
 }
 
@@ -590,8 +825,9 @@ void SPHWorkstation<D, TEOM>::calculate_intial_sigma(double t)
   CREATE_VIEW(device_, systemPtr->cabana_particles);
   auto simd_policy = Cabana::SimdPolicy<VECTOR_LENGTH,ExecutionSpace>(0, systemPtr->cabana_particles.size());
   double hT = settingsPtr->hT;
-  double hEta = settingsPtr->hEta;
+  // (longitudinal smoothing is now per-particle: read hydro_info::h_eta inside the lambdas)
   bool factorized = (D == 3) && settingsPtr->factorized_kernel;
+  const ccake::KernelType kt = static_cast<ccake::KernelType>(settingsPtr->kernel_id);
 
   //creating outfile to for kernal function output
   /*ofstream outfile;
@@ -600,10 +836,12 @@ void SPHWorkstation<D, TEOM>::calculate_intial_sigma(double t)
 
   //Reset smoothed fields. Initializes using the contribution of the particle to the density evaluated
   //on top of itself because the loop over the neighbour particles does not include the particle itself.
-  double zero[D] = {};
-  double kern0 = factorized ? SPHkernel<D>::kernel(zero, zero, hT, hEta) : SPHkernel<D>::kernel(0.0, hT);
   auto reset_fields = KOKKOS_LAMBDA(const int is, const int ia) //First index for loop over struct, second for loop over array
   {
+    double zero[D] = {};
+    double h_i = device_hydro_scalar.access(is, ia, hydro_info::h);
+    double h_eta_i = device_hydro_scalar.access(is, ia, hydro_info::h_eta);
+    double kern0 = factorized ? SPHkernel<D>::kernel(zero, zero, h_i, h_eta_i, kt) : SPHkernel<D>::kernel(0.0, h_i, kt);
     device_hydro_scalar.access(is, ia, hydro_info::sigma_lab) = device_sph_mass.access(is, ia, densities_info::s)*kern0;
   };
   Cabana::simd_parallel_for( simd_policy, reset_fields, "reset_fields" );
@@ -615,7 +853,9 @@ void SPHWorkstation<D, TEOM>::calculate_intial_sigma(double t)
         r1[idir] = device_position(iparticle,idir);
         r2[idir] = device_position(jparticle,idir);
     }
-    double kern = factorized ? SPHkernel<D>::kernel(r1, r2, hT, hEta) : SPHkernel<D>::kernel(SPHkernel<D>::distance(r1, r2), hT);
+    double h_i = device_hydro_scalar(iparticle, hydro_info::h);
+    double h_eta_i = device_hydro_scalar(iparticle, hydro_info::h_eta);
+    double kern = factorized ? SPHkernel<D>::kernel(r1, r2, h_i, h_eta_i, kt) : SPHkernel<D>::kernel(SPHkernel<D>::distance(r1, r2), h_i, kt);
 
     //outputting kernel function to the outfile "kernel_{hT}.dat"
     /*outfile << kern << distance << endl;
@@ -628,7 +868,7 @@ void SPHWorkstation<D, TEOM>::calculate_intial_sigma(double t)
   auto range_policy = Kokkos::RangePolicy<ExecutionSpace>(0, systemPtr->cabana_particles.size());
   Cabana::neighbor_parallel_for( range_policy, smooth_fields,
                                  systemPtr->neighbour_list, Cabana::FirstNeighborsTag(),
-                                 Cabana::TeamOpTag(), "smooth_fields_kernel");
+                                 Cabana::SerialOpTag(), "smooth_fields_kernel");
 
   Kokkos::fence();
   auto update_sigma = KOKKOS_LAMBDA(const int is, const int ia){
@@ -642,6 +882,61 @@ void SPHWorkstation<D, TEOM>::calculate_intial_sigma(double t)
   Cabana::simd_parallel_for( simd_policy, update_sigma, "update_input_thermodynamics" );
   Kokkos::fence();
 
+}
+
+
+/// @brief Recompute the per-particle adaptive smoothing length.
+/// @details Sets \f$ h_i = \eta_h\,(\nu_i/\sigma^{\rm lab}_i)^{1/D} \f$, where
+/// \f$\sigma^{\rm lab}_i = \sum_j \nu_j\,W(r_{ij},h_i)\f$ is the computational-frame
+/// SPH number density (slice `sigma_lab`) and \f$\nu_i\f$ is the particle's mass
+/// normalization (slice `sph_mass`, which equals 1 after initialization). This makes
+/// the kernel support track the local particle spacing, so each particle keeps a
+/// healthy neighbour count even when the spacing varies strongly (adaptive/Poisson
+/// ICs). The result is clamped to [h_min, h_max] (auto-derived from hT if unset).
+/// A no-op when `smoothing_length_mode == "constant"` (h stays equal to hT).
+/// @note Lagged/explicit: callers pass the sigma_lab from the current step; h then
+/// feeds the next neighbour-list cutoff and the gradient kernels. @see get_time_derivatives
+/// @tparam D The dimensionality of the simulation.
+/// @tparam TEOM The equation of motion class to be used in the simulation.
+template<unsigned int D, template<unsigned int> class TEOM>
+void SPHWorkstation<D, TEOM>::update_smoothing_lengths()
+{
+  if ( settingsPtr->smoothing_length_mode == "constant" ) return;
+
+  CREATE_VIEW(device_, systemPtr->cabana_particles);
+  auto simd_policy = Cabana::SimdPolicy<VECTOR_LENGTH,ExecutionSpace>(0, systemPtr->cabana_particles.size());
+  const double eta_h     = settingsPtr->eta_h;
+  const double eta_h_eta = settingsPtr->eta_h_eta; // 0 => longitudinal h stays at the fixed global hEta
+  const double hT        = settingsPtr->hT;
+  const double hEta      = settingsPtr->hEta;
+  // floor/ceiling bound the h-range; 0 in settings => auto-derive from hT.
+  const double hmin = settingsPtr->h_min > 0.0 ? settingsPtr->h_min : 0.1*hT;
+  const double hmax = settingsPtr->h_max > 0.0 ? settingsPtr->h_max : 10.0*hT;
+  const double inv_D = 1.0/static_cast<double>(D);
+
+  auto update_h = KOKKOS_LAMBDA(const int is, const int ia)
+  {
+    double sigma_lab = device_hydro_scalar.access(is, ia, hydro_info::sigma_lab);
+    double nu        = device_sph_mass.access(is, ia, densities_info::s);
+    // lambda = (nu/sigma_lab)^(1/D) is the local mean inter-particle spacing; both the
+    // transverse and longitudinal smoothing lengths scale off it (with coefficients eta_h,
+    // eta_h_eta), so grad-h Omega stays a single-scale derivative in lambda.
+    const bool ok = ( sigma_lab > 0.0 && nu > 0.0 );
+    const double lambda = ok ? Kokkos::pow( nu/sigma_lab, inv_D ) : 0.0;
+    double h = ok ? eta_h * lambda : hT;
+    h = (h < hmin) ? hmin : ( (h > hmax) ? hmax : h );  // clamp to [h_min, h_max]
+    device_hydro_scalar.access(is, ia, hydro_info::h) = h;
+    // longitudinal length: per-particle when eta_h_eta>0, else the fixed global hEta
+    // (eta_h_eta==0 reproduces the pre-change behaviour bit-for-bit).
+    double h_eta = hEta;
+    if ( eta_h_eta > 0.0 ) {
+      h_eta = ok ? eta_h_eta * lambda : hEta;
+      h_eta = (h_eta < hmin) ? hmin : ( (h_eta > hmax) ? hmax : h_eta );
+    }
+    device_hydro_scalar.access(is, ia, hydro_info::h_eta) = h_eta;
+  };
+  Cabana::simd_parallel_for( simd_policy, update_h, "update_smoothing_lengths" );
+  Kokkos::fence();
 }
 
 
@@ -802,11 +1097,16 @@ template<unsigned int D, template<unsigned int> class TEOM>
 void SPHWorkstation<D, TEOM>::smooth_all_particle_gradients(double time_squared)
 {
   double hT = settingsPtr->hT;
-  double hEta = settingsPtr->hEta;
+  // (longitudinal smoothing is now per-particle: read hydro_info::h_eta inside the lambdas)
   bool factorized = (D == 3) && settingsPtr->factorized_kernel;
+  const ccake::KernelType kt = static_cast<ccake::KernelType>(settingsPtr->kernel_id);
   double t = systemPtr->t;
   bool using_shear = settingsPtr->using_shear;
   bool using_diffusion = settingsPtr->using_diffusion;
+  // grad-h conservation: replace the symmetric pressure force by the Springel-Hernquist/
+  // Price form, pairing each particle's pressure term with its own kernel gradient and Omega.
+  bool gradh = (settingsPtr->smoothing_length_mode != "constant")
+            && (settingsPtr->variable_h_conservation == "gradh");
   auto simd_policy = Cabana::SimdPolicy<VECTOR_LENGTH,ExecutionSpace>(0, systemPtr->cabana_particles.size());
 
   CREATE_VIEW(device_, systemPtr->cabana_particles);
@@ -819,9 +1119,9 @@ void SPHWorkstation<D, TEOM>::smooth_all_particle_gradients(double time_squared)
       device_hydro_vector.access(is, ia, ccake::hydro_info::gradshear, idir) = 0.0;
       device_hydro_vector.access(is, ia, ccake::hydro_info::divshear, idir) = 0.0;
       device_hydro_vector.access(is, ia, ccake::hydro_info::gradE,idir)  = 0.0;
-      for (int jdir=0; jdir < D; ++jdir)
+      for (int jdir=0; jdir < D; ++jdir) {
         device_hydro_space_matrix.access(is, ia,ccake::hydro_info::gradV, idir, jdir) = 0.0;
-       
+      }
     }
     for(int icharge=0; icharge<3; ++icharge){
       device_hydro_vector.access(is, ia, ccake::hydro_info::div_qa, icharge) = 0.0;
@@ -845,7 +1145,23 @@ void SPHWorkstation<D, TEOM>::smooth_all_particle_gradients(double time_squared)
         pos_b[idir] = device_position(particle_b,idir);
         rel_sep[idir] = pos_a[idir] - pos_b[idir];
     }
-    if (factorized) SPHkernel<D>::gradKernel(rel_sep, pos_a, pos_b, hT, hEta, gradK_aux); else { double r = SPHkernel<D>::distance(pos_a, pos_b); SPHkernel<D>::gradKernel(rel_sep, r, hT, gradK_aux); }
+    // adaptive-h: symmetric (half-averaged) kernel gradient, evaluated at both
+    // particles' smoothing lengths. In constant mode h_a==h_b==hT, so 0.5*(g+g)
+    // is bit-identical to the original single-h gradient.
+    double h_a = device_hydro_scalar(particle_a, hydro_info::h);
+    double h_b = device_hydro_scalar(particle_b, hydro_info::h);
+    double h_eta_a = device_hydro_scalar(particle_a, hydro_info::h_eta);
+    double h_eta_b = device_hydro_scalar(particle_b, hydro_info::h_eta);
+    double gradK_a[D], gradK_b[D]; // per-h kernel gradients (also reused for grad-h gradP)
+    if (factorized) {
+      SPHkernel<D>::gradKernel(rel_sep, pos_a, pos_b, h_a, h_eta_a, gradK_a, kt);
+      SPHkernel<D>::gradKernel(rel_sep, pos_a, pos_b, h_b, h_eta_b, gradK_b, kt);
+    } else {
+      double r = SPHkernel<D>::distance(pos_a, pos_b);
+      SPHkernel<D>::gradKernel(rel_sep, r, h_a, gradK_a, kt);
+      SPHkernel<D>::gradKernel(rel_sep, r, h_b, gradK_b, kt);
+    }
+    for (int idir=0; idir<D; ++idir) gradK_aux[idir] = 0.5*(gradK_a[idir] + gradK_b[idir]);
 
     double pressure_a     = device_thermo(particle_a, thermo_info::p);
     double pressure_b     = device_thermo(particle_b, thermo_info::p);
@@ -861,23 +1177,44 @@ void SPHWorkstation<D, TEOM>::smooth_all_particle_gradients(double time_squared)
     double gamma_a        = device_hydro_scalar(particle_a, hydro_info::gamma);
     double gamma_b        = device_hydro_scalar(particle_b, hydro_info::gamma);
 
-    milne::Vector<double,D> gradK, sigsigK, gradP, gradE, v_a, v_b, gradBulk, gradshear, divshear;
+    milne::Vector<double,D> gradK, gradKkin, sigsigK, gradP, gradE, v_a, v_b, gradBulk, gradshear, divshear;
     milne::Matrix<double, D, D> gradV;
     for(int idir=0; idir<D; ++idir){
-      gradK(idir) = gradK_aux[idir];
+      gradK(idir) = gradK_aux[idir];                            // symmetrized 1/2(grad W_a + grad W_b): used only in the non-gradh path
+      // kinematic gradient (gradV->theta, gradE): under gradh use the GATHER grad W(h_a) so theta = the
+      // density's own dsigma/dt (continuity); outside gradh fall back to the symmetrized kernel. Verified
+      // on the viscous grad-h glass: Eloss ~ -0.15 (matches the symmetric-kernel result, both conserving).
+      gradKkin(idir) = gradh ? gradK_a[idir] : gradK_aux[idir];
       v_a(idir) = device_hydro_vector(particle_a, hydro_info::v, idir);
       v_b(idir) = device_hydro_vector(particle_b, hydro_info::v, idir);
     };
 
     sigsigK = sph_mass_s_b * sigma_lab_a * gradK;
-    gradP = (sigsqrb*pressure_b + sigsqra*pressure_a ) * sigsigK;
-    gradE = (sph_mass_s_b/sigma_lab_a)*( energy_b-energy_a )*gradK;
+    // grad-h force gradients (Price 2012): each particle's pressure/stress term keeps its OWN
+    // h-kernel grad W(h) and is divided by that particle's Omega -> the per-term split sigsigKa/sigsigKb.
+    // Outside gradh, Omega==1 and we keep the symmetrized kernel (sigsigKa==sigsigKb==sigsigK), so the
+    // symmetric forms are recovered bit-identically. Applied UNIFORMLY to all force gradients below
+    // (gradP, gradBulk, gradshear, divshear) so the full ideal+viscous force is grad-h consistent.
+    double Omega_a = device_hydro_scalar(particle_a, hydro_info::Omega);
+    double Omega_b = device_hydro_scalar(particle_b, hydro_info::Omega);
+    milne::Vector<double,D> sigsigKa, sigsigKb;
+    for(int idir=0; idir<D; ++idir){
+      if (gradh){ sigsigKa(idir) = (sph_mass_s_b*sigma_lab_a/Omega_a)*gradK_a[idir];
+                  sigsigKb(idir) = (sph_mass_s_b*sigma_lab_a/Omega_b)*gradK_b[idir]; }
+      else      { sigsigKa(idir) = sigsigK(idir); sigsigKb(idir) = sigsigK(idir); }
+    }
+    gradP = sigsqra*pressure_a*sigsigKa + sigsqrb*pressure_b*sigsigKb;
+    // kinematic gathers: difference form / (sigma_a*Omega_a), gather kernel grad W(h_a) under gradh.
+    gradE = (sph_mass_s_b/(sigma_lab_a*Omega_a))*( energy_b-energy_a )*gradKkin;
     //gradE = (sigsqrb*energy_b + sigsqra*energy_a ) * sigsigK;
-    gradBulk = (bulk_b/sigma_lab_b/sigma_lab_b + bulk_a/sigma_lab_a/sigma_lab_a)*sigsigK;
+    gradBulk = (sigsqra*bulk_a)*sigsigKa + (sigsqrb*bulk_b)*sigsigKb;
     //gradV    = (sph_mass_s_b/sigma_lab_a)*( v_b -  v_a )*gradK;
     for(int idir=0; idir<D; ++idir)
     for(int jdir=0; jdir<D; ++jdir)
-      gradV(idir,jdir) = (sph_mass_s_b/sigma_lab_a)*( v_b(jdir) -  v_a(jdir) )*gradK(idir);
+      // grad-h: the SPH velocity gradient carries 1/Omega_a, so BOTH its trace (divV = expansion
+      // theta) and the shear part (grad_uj) are grad-h consistent. Omega==1 outside gradh mode,
+      // so this is bit-identical for constant-h and symmetric runs.
+      gradV(idir,jdir) = (sph_mass_s_b/(sigma_lab_a*Omega_a))*( v_b(jdir) -  v_a(jdir) )*gradKkin(idir);
 
 
     if (using_shear){
@@ -894,9 +1231,10 @@ void SPHWorkstation<D, TEOM>::smooth_all_particle_gradients(double time_squared)
         milne::Matrix<double,D,D> vminia, vminib;
         milne::mini(vminia, shv_a);
         milne::mini(vminib, shv_b);
-        gradshear = milne::contract(sigsigK, v_a)*( sigsqrb*shv_0i_b + sigsqra*shv_0i_a );
-        divshear  = sigsqrb*sigsigK*milne::transpose(vminib)
-                  + sigsqra*sigsigK*milne::transpose(vminia);
+        gradshear = milne::contract(sigsigKa, v_a)*sigsqra*shv_0i_a
+                  + milne::contract(sigsigKb, v_a)*sigsqrb*shv_0i_b;
+        divshear  = sigsqra*sigsigKa*milne::transpose(vminia)
+                  + sigsqrb*sigsigKb*milne::transpose(vminib);
       }
       else{
         double shv_0i_a  = device_hydro_spacetime_matrix(particle_a, hydro_info::shv, 0, 3);
@@ -904,10 +1242,11 @@ void SPHWorkstation<D, TEOM>::smooth_all_particle_gradients(double time_squared)
         milne::Matrix<double,D,D> vminia, vminib;
         vminia(0,0) = device_hydro_spacetime_matrix(particle_a, hydro_info::shv, 3, 3);
         vminib(0,0) = device_hydro_spacetime_matrix(particle_b, hydro_info::shv, 3, 3);
-        gradshear = milne::contract(sigsigK, v_a)*( sigsqrb*shv_0i_b + sigsqra*shv_0i_a );
+        gradshear = milne::contract(sigsigKa, v_a)*sigsqra*shv_0i_a
+                  + milne::contract(sigsigKb, v_a)*sigsqrb*shv_0i_b;
         ///\todo do we need this transpose here?
-        divshear  = sigsqrb*sigsigK*vminib
-                  + sigsqra*sigsigK*vminia;        
+        divshear  = sigsqra*sigsigKa*vminia
+                  + sigsqrb*sigsigKb*vminib;
       }
 
     }
@@ -935,13 +1274,13 @@ void SPHWorkstation<D, TEOM>::smooth_all_particle_gradients(double time_squared)
             diff_b(icharge,idir) = device_hydro_diffusion(particle_b, hydro_info::diffusion, icharge,idir+1);
           }
         }
-        grad_qa = milne::contract(sigsigK, v_a)*( sigsqrb*diff_b0 + sigsqra*diff_a0 );
-        for(int jcharge=0; jcharge<3; ++jcharge){  
+        grad_qa = milne::contract(sigsigKa, v_a)*sigsqra*diff_a0 + milne::contract(sigsigKb, v_a)*sigsqrb*diff_b0;
+        for(int jcharge=0; jcharge<3; ++jcharge){
           div_qa(jcharge) = 0.0;
           for(int idir=0; idir<D; ++idir){
-            div_qa(jcharge) += sigsqrb*sigsigK(idir)*diff_b(jcharge,idir)
-                                + sigsqra*sigsigK(idir)*diff_a(jcharge,idir);
-            grad_alpha_a(idir,jcharge) = (sph_mass_s_b/sigma_lab_a)*( alpha_vec_b(jcharge) -  alpha_vec_a(jcharge) )*gradK(idir);
+            div_qa(jcharge) += sigsqra*sigsigKa(idir)*diff_a(jcharge,idir)
+                                + sigsqrb*sigsigKb(idir)*diff_b(jcharge,idir);
+            grad_alpha_a(idir,jcharge) = (sph_mass_s_b/(sigma_lab_a*Omega_a))*( alpha_vec_b(jcharge) -  alpha_vec_a(jcharge) )*gradKkin(idir);
           }
         }
       }
@@ -954,11 +1293,11 @@ void SPHWorkstation<D, TEOM>::smooth_all_particle_gradients(double time_squared)
           diff_a(icharge) = device_hydro_diffusion(particle_a, hydro_info::diffusion,icharge,3);
           diff_b(icharge) = device_hydro_diffusion(particle_b, hydro_info::diffusion,icharge,3);
         }
-        grad_qa = milne::contract(sigsigK, v_a)*( sigsqrb*diff_b0 + sigsqra*diff_a0 );
-        for(int jcharge=0; jcharge<3; ++jcharge){  
-          div_qa(jcharge) += sigsqrb*sigsigK(0)*diff_b(jcharge)
-                              + sigsqra*sigsigK(0)*diff_a(jcharge);
-          grad_alpha_a(0,jcharge) = (sph_mass_s_b/sigma_lab_a)*( alpha_vec_b(jcharge) -  alpha_vec_a(jcharge) )*gradK(0);
+        grad_qa = milne::contract(sigsigKa, v_a)*sigsqra*diff_a0 + milne::contract(sigsigKb, v_a)*sigsqrb*diff_b0;
+        for(int jcharge=0; jcharge<3; ++jcharge){
+          div_qa(jcharge) += sigsqra*sigsigKa(0)*diff_a(jcharge)
+                              + sigsqrb*sigsigKb(0)*diff_b(jcharge);
+          grad_alpha_a(0,jcharge) = (sph_mass_s_b/(sigma_lab_a*Omega_a))*( alpha_vec_b(jcharge) -  alpha_vec_a(jcharge) )*gradKkin(0);
         }
       }
       //Accumulate diffusion quantities
@@ -985,8 +1324,9 @@ void SPHWorkstation<D, TEOM>::smooth_all_particle_gradients(double time_squared)
   auto range_policy = Kokkos::RangePolicy<ExecutionSpace>(0, systemPtr->cabana_particles.size());
   Cabana::neighbor_parallel_for(range_policy, smooth_gradients,
                                  systemPtr->neighbour_list, Cabana::FirstNeighborsTag(),
-                                 Cabana::TeamOpTag(), "smooth_gradients_kernel");
+                                 Cabana::SerialOpTag(), "smooth_gradients_kernel");
   Kokkos::fence();
+
   return;
 }
 
@@ -1275,6 +1615,13 @@ void SPHWorkstation<D, TEOM>::process_initial_conditions()
     for (int i=0; i<D;++i) u[i] = p.hydro.u(i);
     p.hydro.gamma     = TEOM<D>::gamma_calc(u,t2) ;
 
+    // initial smoothing length: start every particle at the global hT/hEta. In
+    // constant mode this never changes; in adaptive mode it is the seed for the
+    // self-consistent sigma<->h iteration in initialize_entropy_and_charge_densities.
+    p.hydro.h         = settingsPtr->hT;
+    p.hydro.h_eta     = settingsPtr->hEta;   // longitudinal seed (per-particle adaptive when eta_h_eta>0)
+    p.hydro.Omega     = 1.0;
+
 
 
     // normalize all extensive densities to 1
@@ -1555,6 +1902,12 @@ void SPHWorkstation<D, TEOM>::get_time_derivatives(double dt)
   // smooth all particle fields - s, rhoB, rhoQ and rhoS and sigma
   { CCAKE_PHASE("03_smooth_fields");
     smooth_all_particle_fields(t2); }
+
+  // adaptive smoothing length: recompute h_i from the freshly smoothed sigma_lab.
+  // No-op in constant mode. h then feeds this step's gradients and the next
+  // step's neighbour-list cutoff (lagged/explicit update).
+  { CCAKE_PHASE("03b_update_h");
+    update_smoothing_lengths(); }
 
   // Update particle thermodynamic properties
   { CCAKE_PHASE("04_thermodynamics");
@@ -2090,8 +2443,10 @@ template<>
 void SPHWorkstation<3, EoM_cartesian>::smooth_all_particle_gradients(double time_squared)
 {
   double hT = settingsPtr->hT;
-  double hEta = settingsPtr->hEta;
+  // (longitudinal smoothing is now per-particle: read hydro_info::h_eta inside the lambdas)
   bool factorized = settingsPtr->factorized_kernel;
+  const ccake::KernelType kt = static_cast<ccake::KernelType>(settingsPtr->kernel_id);
+  bool gradh = (settingsPtr->smoothing_length_mode != "constant") && (settingsPtr->variable_h_conservation == "gradh");
   double t = systemPtr->t;
   bool using_shear = settingsPtr->using_shear;
   bool using_diffusion = settingsPtr->using_diffusion;
@@ -2131,7 +2486,21 @@ void SPHWorkstation<3, EoM_cartesian>::smooth_all_particle_gradients(double time
       rel_sep[idir] = pos_a[idir] - pos_b[idir];
     }
     double gradK_aux[3];
-    if (factorized) SPHkernel<3>::gradKernel(rel_sep, pos_a, pos_b, hT, hEta, gradK_aux); else { double r = SPHkernel<3>::distance(pos_a, pos_b); SPHkernel<3>::gradKernel(rel_sep, r, hT, gradK_aux); }
+    // adaptive-h: symmetric half-averaged kernel gradient (bit-identical to single-h when h_a==h_b==hT)
+    double h_a = device_hydro_scalar(particle_a, hydro_info::h);
+    double h_b = device_hydro_scalar(particle_b, hydro_info::h);
+    double h_eta_a = device_hydro_scalar(particle_a, hydro_info::h_eta);
+    double h_eta_b = device_hydro_scalar(particle_b, hydro_info::h_eta);
+    double gradK_a[3], gradK_b[3];
+    if (factorized) {
+      SPHkernel<3>::gradKernel(rel_sep, pos_a, pos_b, h_a, h_eta_a, gradK_a, kt);
+      SPHkernel<3>::gradKernel(rel_sep, pos_a, pos_b, h_b, h_eta_b, gradK_b, kt);
+    } else {
+      double r = SPHkernel<3>::distance(pos_a, pos_b);
+      SPHkernel<3>::gradKernel(rel_sep, r, h_a, gradK_a, kt);
+      SPHkernel<3>::gradKernel(rel_sep, r, h_b, gradK_b, kt);
+    }
+    for (int idir=0; idir<3; ++idir) gradK_aux[idir] = 0.5*(gradK_a[idir] + gradK_b[idir]);
 
     double pressure_a     = device_thermo(particle_a, thermo_info::p);
     double pressure_b     = device_thermo(particle_b, thermo_info::p);
@@ -2147,23 +2516,34 @@ void SPHWorkstation<3, EoM_cartesian>::smooth_all_particle_gradients(double time
     double gamma_a        = device_hydro_scalar(particle_a, hydro_info::gamma);
     double gamma_b        = device_hydro_scalar(particle_b, hydro_info::gamma);
 
-    cartesian::Vector<double,3> gradK, sigsigK, gradP, gradE, v_a, v_b, gradBulk, gradshear, divshear;
+    cartesian::Vector<double,3> gradK, gradKkin, sigsigK, gradP, gradE, v_a, v_b, gradBulk, gradshear, divshear;
     cartesian::Matrix<double, 3, 3> gradV;
     for(int idir=0; idir<3; ++idir){
-      gradK(idir) = gradK_aux[idir];
+      gradK(idir) = gradK_aux[idir];                            // symmetrized 1/2(grad W_a+grad W_b): non-gradh path only
+      gradKkin(idir) = gradh ? gradK_a[idir] : gradK_aux[idir]; // kinematic gather: grad W(h_a) under gradh, symmetrized otherwise
       v_a(idir) = device_hydro_vector(particle_a, hydro_info::v, idir);
       v_b(idir) = device_hydro_vector(particle_b, hydro_info::v, idir);
     };
 
     sigsigK = sph_mass_s_b * sigma_lab_a * gradK;
-    gradP = (sigsqrb*pressure_b + sigsqra*pressure_a ) * sigsigK;
-    gradE = (sph_mass_s_b/sigma_lab_a)*( energy_b-energy_a )*gradK;
+    // grad-h force gradients: per-term Omega split (sigsigKa/sigsigKb); outside gradh == sigsigK (symmetric).
+    double Omega_a = device_hydro_scalar(particle_a, hydro_info::Omega);
+    double Omega_b = device_hydro_scalar(particle_b, hydro_info::Omega);
+    cartesian::Vector<double,3> sigsigKa, sigsigKb;
+    for(int idir=0; idir<3; ++idir){
+      if (gradh){ sigsigKa(idir) = (sph_mass_s_b*sigma_lab_a/Omega_a)*gradK_a[idir];
+                  sigsigKb(idir) = (sph_mass_s_b*sigma_lab_a/Omega_b)*gradK_b[idir]; }
+      else      { sigsigKa(idir) = sigsigK(idir); sigsigKb(idir) = sigsigK(idir); }
+    }
+    gradP = sigsqra*pressure_a*sigsigKa + sigsqrb*pressure_b*sigsigKb;
+    gradE = (sph_mass_s_b/(sigma_lab_a*Omega_a))*( energy_b-energy_a )*gradKkin;
     //gradE = (sigsqrb*energy_b + sigsqra*energy_a ) * sigsigK;
-    gradBulk = (bulk_b/sigma_lab_b/sigma_lab_b + bulk_a/sigma_lab_a/sigma_lab_a)*sigsigK;
+    gradBulk = (sigsqra*bulk_a)*sigsigKa + (sigsqrb*bulk_b)*sigsigKb;
     //gradV    = (sph_mass_s_b/sigma_lab_a)*( v_b -  v_a )*gradK;
     for(int idir=0; idir<3; ++idir)
     for(int jdir=0; jdir<3; ++jdir)
-      gradV(idir,jdir) = (sph_mass_s_b/sigma_lab_a)*( v_b(jdir) -  v_a(jdir) )*gradK(idir);
+      // grad-h velocity gradient carries 1/Omega_a; kinematic gather grad W(h_a) under gradh (gradKkin).
+      gradV(idir,jdir) = (sph_mass_s_b/(sigma_lab_a*Omega_a))*( v_b(jdir) -  v_a(jdir) )*gradKkin(idir);
 
 
     if (using_shear){
@@ -2179,9 +2559,9 @@ void SPHWorkstation<3, EoM_cartesian>::smooth_all_particle_gradients(double time
         cartesian::Matrix<double,3,3> vminia, vminib;
         cartesian::mini(vminia, shv_a);
         cartesian::mini(vminib, shv_b);
-        gradshear = cartesian::contract(sigsigK, v_a)*( sigsqrb*shv_0i_b + sigsqra*shv_0i_a );
-        divshear  = sigsqrb*sigsigK*cartesian::transpose(vminib)
-                  + sigsqra*sigsigK*cartesian::transpose(vminia);
+        gradshear = cartesian::contract(sigsigKa, v_a)*sigsqra*shv_0i_a + cartesian::contract(sigsigKb, v_a)*sigsqrb*shv_0i_b;
+        divshear  = sigsqra*sigsigKa*cartesian::transpose(vminia)
+                  + sigsqrb*sigsigKb*cartesian::transpose(vminib);
     }
     if(using_diffusion){
       cartesian::Vector<double,3> alpha_vec_a;
@@ -2206,13 +2586,13 @@ void SPHWorkstation<3, EoM_cartesian>::smooth_all_particle_gradients(double time
           diff_b(icharge,idir) = device_hydro_diffusion(particle_b, hydro_info::diffusion, icharge, idir+1);
         }
       }
-      grad_qa = cartesian::contract(sigsigK, v_a)*( sigsqrb*diff_b0 + sigsqra*diff_a0 );
+      grad_qa = cartesian::contract(sigsigKa, v_a)*sigsqra*diff_a0 + cartesian::contract(sigsigKb, v_a)*sigsqrb*diff_b0;
       for(int jcharge=0; jcharge<3; ++jcharge){
         div_qa(jcharge) = 0.0;
         for(int idir=0; idir<3; ++idir){
-          div_qa(jcharge) += sigsqrb*sigsigK(idir)*diff_b(jcharge,idir)
-                              + sigsqra*sigsigK(idir)*diff_a(jcharge,idir);
-          grad_alpha_a(idir,jcharge) = (sph_mass_s_b/sigma_lab_a)*( alpha_vec_b(jcharge) - alpha_vec_a(jcharge) )*gradK(idir);
+          div_qa(jcharge) += sigsqra*sigsigKa(idir)*diff_a(jcharge,idir)
+                              + sigsqrb*sigsigKb(idir)*diff_b(jcharge,idir);
+          grad_alpha_a(idir,jcharge) = (sph_mass_s_b/(sigma_lab_a*Omega_a))*( alpha_vec_b(jcharge) - alpha_vec_a(jcharge) )*gradKkin(idir);
         }
       }
       for(int icharge=0; icharge<3; ++icharge){
@@ -2237,7 +2617,7 @@ void SPHWorkstation<3, EoM_cartesian>::smooth_all_particle_gradients(double time
   auto range_policy = Kokkos::RangePolicy<ExecutionSpace>(0, systemPtr->cabana_particles.size());
   Cabana::neighbor_parallel_for(range_policy, smooth_gradients,
                                  systemPtr->neighbour_list, Cabana::FirstNeighborsTag(),
-                                 Cabana::TeamOpTag(), "smooth_gradients_kernel");
+                                 Cabana::SerialOpTag(), "smooth_gradients_kernel");
   Kokkos::fence();
   return;
 }
@@ -2248,9 +2628,11 @@ template<>
 void SPHWorkstation<2, EoM_cartesian>::smooth_all_particle_gradients(double time_squared)
 {
   double hT = settingsPtr->hT;
+  const ccake::KernelType kt = static_cast<ccake::KernelType>(settingsPtr->kernel_id);
   double t = systemPtr->t;
   bool using_shear = settingsPtr->using_shear;
   bool using_diffusion = settingsPtr->using_diffusion;
+  bool gradh = (settingsPtr->smoothing_length_mode != "constant") && (settingsPtr->variable_h_conservation == "gradh");
   auto simd_policy = Cabana::SimdPolicy<VECTOR_LENGTH,ExecutionSpace>(0, systemPtr->cabana_particles.size());
 
   CREATE_VIEW(device_, systemPtr->cabana_particles);
@@ -2288,7 +2670,13 @@ void SPHWorkstation<2, EoM_cartesian>::smooth_all_particle_gradients(double time
     }
     double rel_sep_norm = SPHkernel<2>::distance(pos_a,pos_b);
     double gradK_aux[2];
-    ccake::SPHkernel<2>::gradKernel( rel_sep, rel_sep_norm, hT, gradK_aux );
+    // adaptive-h: symmetric half-averaged kernel gradient (bit-identical to single-h when h_a==h_b==hT)
+    double h_a = device_hydro_scalar(particle_a, hydro_info::h);
+    double h_b = device_hydro_scalar(particle_b, hydro_info::h);
+    double gradK_a[2], gradK_b[2];
+    ccake::SPHkernel<2>::gradKernel( rel_sep, rel_sep_norm, h_a, gradK_a, kt );
+    ccake::SPHkernel<2>::gradKernel( rel_sep, rel_sep_norm, h_b, gradK_b, kt );
+    for (int idir=0; idir<2; ++idir) gradK_aux[idir] = 0.5*(gradK_a[idir] + gradK_b[idir]);
 
     double pressure_a     = device_thermo(particle_a, thermo_info::p);
     double pressure_b     = device_thermo(particle_b, thermo_info::p);
@@ -2304,23 +2692,34 @@ void SPHWorkstation<2, EoM_cartesian>::smooth_all_particle_gradients(double time
     double gamma_a        = device_hydro_scalar(particle_a, hydro_info::gamma);
     double gamma_b        = device_hydro_scalar(particle_b, hydro_info::gamma);
 
-    cartesian::Vector<double,2> gradK, sigsigK, gradP, gradE, v_a, v_b, gradBulk, gradshear, divshear;
+    cartesian::Vector<double,2> gradK, gradKkin, sigsigK, gradP, gradE, v_a, v_b, gradBulk, gradshear, divshear;
     cartesian::Matrix<double, 2, 2> gradV;
     for(int idir=0; idir<2; ++idir){
-      gradK(idir) = gradK_aux[idir];
+      gradK(idir) = gradK_aux[idir];                            // symmetrized 1/2(grad W_a+grad W_b): non-gradh path only
+      gradKkin(idir) = gradh ? gradK_a[idir] : gradK_aux[idir]; // kinematic gather: grad W(h_a) under gradh, symmetrized otherwise
       v_a(idir) = device_hydro_vector(particle_a, hydro_info::v, idir);
       v_b(idir) = device_hydro_vector(particle_b, hydro_info::v, idir);
     };
 
     sigsigK = sph_mass_s_b * sigma_lab_a * gradK;
-    gradP = (sigsqrb*pressure_b + sigsqra*pressure_a ) * sigsigK;
-    gradE = (sph_mass_s_b/sigma_lab_a)*( energy_b-energy_a )*gradK;
+    // grad-h force gradients: per-term Omega split (sigsigKa/sigsigKb); outside gradh == sigsigK (symmetric).
+    double Omega_a = device_hydro_scalar(particle_a, hydro_info::Omega);
+    double Omega_b = device_hydro_scalar(particle_b, hydro_info::Omega);
+    cartesian::Vector<double,2> sigsigKa, sigsigKb;
+    for(int idir=0; idir<2; ++idir){
+      if (gradh){ sigsigKa(idir) = (sph_mass_s_b*sigma_lab_a/Omega_a)*gradK_a[idir];
+                  sigsigKb(idir) = (sph_mass_s_b*sigma_lab_a/Omega_b)*gradK_b[idir]; }
+      else      { sigsigKa(idir) = sigsigK(idir); sigsigKb(idir) = sigsigK(idir); }
+    }
+    gradP = sigsqra*pressure_a*sigsigKa + sigsqrb*pressure_b*sigsigKb;
+    gradE = (sph_mass_s_b/(sigma_lab_a*Omega_a))*( energy_b-energy_a )*gradKkin;
     //gradE = (sigsqrb*energy_b + sigsqra*energy_a ) * sigsigK;
-    gradBulk = (bulk_b/sigma_lab_b/sigma_lab_b + bulk_a/sigma_lab_a/sigma_lab_a)*sigsigK;
+    gradBulk = (sigsqra*bulk_a)*sigsigKa + (sigsqrb*bulk_b)*sigsigKb;
     //gradV    = (sph_mass_s_b/sigma_lab_a)*( v_b -  v_a )*gradK;
     for(int idir=0; idir<2; ++idir)
     for(int jdir=0; jdir<2; ++jdir)
-      gradV(idir,jdir) = (sph_mass_s_b/sigma_lab_a)*( v_b(jdir) -  v_a(jdir) )*gradK(idir);
+      // grad-h velocity gradient carries 1/Omega_a; kinematic gather grad W(h_a) under gradh (gradKkin).
+      gradV(idir,jdir) = (sph_mass_s_b/(sigma_lab_a*Omega_a))*( v_b(jdir) -  v_a(jdir) )*gradKkin(idir);
 
 
     if (using_shear){
@@ -2336,9 +2735,9 @@ void SPHWorkstation<2, EoM_cartesian>::smooth_all_particle_gradients(double time
         cartesian::Matrix<double,2,2> vminia, vminib;
         cartesian::mini(vminia, shv_a);
         cartesian::mini(vminib, shv_b);
-        gradshear = cartesian::contract(sigsigK, v_a)*( sigsqrb*shv_0i_b + sigsqra*shv_0i_a );
-        divshear  = sigsqrb*sigsigK*cartesian::transpose(vminib)
-                  + sigsqra*sigsigK*cartesian::transpose(vminia);
+        gradshear = cartesian::contract(sigsigKa, v_a)*sigsqra*shv_0i_a + cartesian::contract(sigsigKb, v_a)*sigsqrb*shv_0i_b;
+        divshear  = sigsqra*sigsigKa*cartesian::transpose(vminia)
+                  + sigsqrb*sigsigKb*cartesian::transpose(vminib);
     }
     if(using_diffusion){
       cartesian::Vector<double,3> alpha_vec_a;
@@ -2363,13 +2762,13 @@ void SPHWorkstation<2, EoM_cartesian>::smooth_all_particle_gradients(double time
           diff_b(icharge,idir) = device_hydro_diffusion(particle_b, hydro_info::diffusion, icharge, idir+1);
         }
       }
-      grad_qa = cartesian::contract(sigsigK, v_a)*( sigsqrb*diff_b0 + sigsqra*diff_a0 );
+      grad_qa = cartesian::contract(sigsigKa, v_a)*sigsqra*diff_a0 + cartesian::contract(sigsigKb, v_a)*sigsqrb*diff_b0;
       for(int jcharge=0; jcharge<3; ++jcharge){
         div_qa(jcharge) = 0.0;
         for(int idir=0; idir<2; ++idir){
-          div_qa(jcharge) += sigsqrb*sigsigK(idir)*diff_b(jcharge,idir)
-                              + sigsqra*sigsigK(idir)*diff_a(jcharge,idir);
-          grad_alpha_a(idir,jcharge) = (sph_mass_s_b/sigma_lab_a)*( alpha_vec_b(jcharge) - alpha_vec_a(jcharge) )*gradK(idir);
+          div_qa(jcharge) += sigsqra*sigsigKa(idir)*diff_a(jcharge,idir)
+                              + sigsqrb*sigsigKb(idir)*diff_b(jcharge,idir);
+          grad_alpha_a(idir,jcharge) = (sph_mass_s_b/(sigma_lab_a*Omega_a))*( alpha_vec_b(jcharge) - alpha_vec_a(jcharge) )*gradKkin(idir);
         }
       }
       for(int icharge=0; icharge<3; ++icharge){
@@ -2394,7 +2793,7 @@ void SPHWorkstation<2, EoM_cartesian>::smooth_all_particle_gradients(double time
   auto range_policy = Kokkos::RangePolicy<ExecutionSpace>(0, systemPtr->cabana_particles.size());
   Cabana::neighbor_parallel_for(range_policy, smooth_gradients,
                                  systemPtr->neighbour_list, Cabana::FirstNeighborsTag(),
-                                 Cabana::TeamOpTag(), "smooth_gradients_kernel");
+                                 Cabana::SerialOpTag(), "smooth_gradients_kernel");
   Kokkos::fence();
   return;
 }
@@ -2405,9 +2804,11 @@ template<>
 void SPHWorkstation<1, EoM_cartesian>::smooth_all_particle_gradients(double time_squared)
 {
   double hT = settingsPtr->hT;
+  const ccake::KernelType kt = static_cast<ccake::KernelType>(settingsPtr->kernel_id);
   double t = systemPtr->t;
   bool using_shear = settingsPtr->using_shear;
   bool using_diffusion = settingsPtr->using_diffusion;
+  bool gradh = (settingsPtr->smoothing_length_mode != "constant") && (settingsPtr->variable_h_conservation == "gradh");
   auto simd_policy = Cabana::SimdPolicy<VECTOR_LENGTH,ExecutionSpace>(0, systemPtr->cabana_particles.size());
 
   CREATE_VIEW(device_, systemPtr->cabana_particles);
@@ -2444,7 +2845,13 @@ void SPHWorkstation<1, EoM_cartesian>::smooth_all_particle_gradients(double time
     }
     double rel_sep_norm = SPHkernel<1>::distance(pos_a,pos_b);
     double gradK_aux[1];
-    ccake::SPHkernel<1>::gradKernel( rel_sep, rel_sep_norm, hT, gradK_aux );
+    // adaptive-h: symmetric half-averaged kernel gradient (bit-identical to single-h when h_a==h_b==hT)
+    double h_a = device_hydro_scalar(particle_a, hydro_info::h);
+    double h_b = device_hydro_scalar(particle_b, hydro_info::h);
+    double gradK_a[1], gradK_b[1];
+    ccake::SPHkernel<1>::gradKernel( rel_sep, rel_sep_norm, h_a, gradK_a, kt );
+    ccake::SPHkernel<1>::gradKernel( rel_sep, rel_sep_norm, h_b, gradK_b, kt );
+    gradK_aux[0] = 0.5*(gradK_a[0] + gradK_b[0]);
 
     double pressure_a     = device_thermo(particle_a, thermo_info::p);
     double pressure_b     = device_thermo(particle_b, thermo_info::p);
@@ -2460,23 +2867,34 @@ void SPHWorkstation<1, EoM_cartesian>::smooth_all_particle_gradients(double time
     double gamma_a        = device_hydro_scalar(particle_a, hydro_info::gamma);
     double gamma_b        = device_hydro_scalar(particle_b, hydro_info::gamma);
 
-    cartesian::Vector<double,1> gradK, sigsigK, gradP, gradE, v_a, v_b, gradBulk, gradshear, divshear;
+    cartesian::Vector<double,1> gradK, gradKkin, sigsigK, gradP, gradE, v_a, v_b, gradBulk, gradshear, divshear;
     cartesian::Matrix<double, 1, 1> gradV;
     for(int idir=0; idir<1; ++idir){
-      gradK(idir) = gradK_aux[idir];
+      gradK(idir) = gradK_aux[idir];                            // symmetrized 1/2(grad W_a+grad W_b): non-gradh path only
+      gradKkin(idir) = gradh ? gradK_a[idir] : gradK_aux[idir]; // kinematic gather: grad W(h_a) under gradh, symmetrized otherwise
       v_a(idir) = device_hydro_vector(particle_a, hydro_info::v, idir);
       v_b(idir) = device_hydro_vector(particle_b, hydro_info::v, idir);
     };
 
     sigsigK = sph_mass_s_b * sigma_lab_a * gradK;
-    gradP = (sigsqrb*pressure_b + sigsqra*pressure_a ) * sigsigK;
-    gradE = (sph_mass_s_b/sigma_lab_a)*( energy_b-energy_a )*gradK;
+    // grad-h force gradients: per-term Omega split (sigsigKa/sigsigKb); outside gradh == sigsigK (symmetric).
+    double Omega_a = device_hydro_scalar(particle_a, hydro_info::Omega);
+    double Omega_b = device_hydro_scalar(particle_b, hydro_info::Omega);
+    cartesian::Vector<double,1> sigsigKa, sigsigKb;
+    for(int idir=0; idir<1; ++idir){
+      if (gradh){ sigsigKa(idir) = (sph_mass_s_b*sigma_lab_a/Omega_a)*gradK_a[idir];
+                  sigsigKb(idir) = (sph_mass_s_b*sigma_lab_a/Omega_b)*gradK_b[idir]; }
+      else      { sigsigKa(idir) = sigsigK(idir); sigsigKb(idir) = sigsigK(idir); }
+    }
+    gradP = sigsqra*pressure_a*sigsigKa + sigsqrb*pressure_b*sigsigKb;
+    gradE = (sph_mass_s_b/(sigma_lab_a*Omega_a))*( energy_b-energy_a )*gradKkin;
     //gradE = (sigsqrb*energy_b + sigsqra*energy_a ) * sigsigK;
-    gradBulk = (bulk_b/sigma_lab_b/sigma_lab_b + bulk_a/sigma_lab_a/sigma_lab_a)*sigsigK;
+    gradBulk = (sigsqra*bulk_a)*sigsigKa + (sigsqrb*bulk_b)*sigsigKb;
     //gradV    = (sph_mass_s_b/sigma_lab_a)*( v_b -  v_a )*gradK;
     for(int idir=0; idir<1; ++idir)
     for(int jdir=0; jdir<1; ++jdir)
-      gradV(idir,jdir) = (sph_mass_s_b/sigma_lab_a)*( v_b(jdir) -  v_a(jdir) )*gradK(idir);
+      // grad-h velocity gradient carries 1/Omega_a; kinematic gather grad W(h_a) under gradh (gradKkin).
+      gradV(idir,jdir) = (sph_mass_s_b/(sigma_lab_a*Omega_a))*( v_b(jdir) -  v_a(jdir) )*gradKkin(idir);
 
 
     if (using_shear){
@@ -2485,10 +2903,10 @@ void SPHWorkstation<1, EoM_cartesian>::smooth_all_particle_gradients(double time
         cartesian::Matrix<double,1,1> vminia, vminib;
         vminia(0,0) = device_hydro_spacetime_matrix(particle_a, hydro_info::shv, 3, 3);
         vminib(0,0) = device_hydro_spacetime_matrix(particle_b, hydro_info::shv, 3, 3);
-        gradshear = cartesian::contract(sigsigK, v_a)*( sigsqrb*shv_0i_b + sigsqra*shv_0i_a );
+        gradshear = cartesian::contract(sigsigKa, v_a)*sigsqra*shv_0i_a + cartesian::contract(sigsigKb, v_a)*sigsqrb*shv_0i_b;
         ///\todo do we need this transpose here?
-        divshear  = sigsqrb*sigsigK*vminib
-                  + sigsqra*sigsigK*vminia;
+        divshear  = sigsqra*sigsigKa*vminia
+                  + sigsqrb*sigsigKb*vminib;
     }
     if(using_diffusion){
       cartesian::Vector<double,3> alpha_vec_a;
@@ -2511,11 +2929,11 @@ void SPHWorkstation<1, EoM_cartesian>::smooth_all_particle_gradients(double time
         diff_a(icharge) = device_hydro_diffusion(particle_a, hydro_info::diffusion, icharge, 3);
         diff_b(icharge) = device_hydro_diffusion(particle_b, hydro_info::diffusion, icharge, 3);
       }
-      grad_qa = cartesian::contract(sigsigK, v_a)*( sigsqrb*diff_b0 + sigsqra*diff_a0 );
+      grad_qa = cartesian::contract(sigsigKa, v_a)*sigsqra*diff_a0 + cartesian::contract(sigsigKb, v_a)*sigsqrb*diff_b0;
       for(int jcharge=0; jcharge<3; ++jcharge){
-        div_qa(jcharge) = sigsqrb*sigsigK(0)*diff_b(jcharge)
-                          + sigsqra*sigsigK(0)*diff_a(jcharge);
-        grad_alpha_a(0,jcharge) = (sph_mass_s_b/sigma_lab_a)*( alpha_vec_b(jcharge) - alpha_vec_a(jcharge) )*gradK(0);
+        div_qa(jcharge) = sigsqra*sigsigKa(0)*diff_a(jcharge)
+                          + sigsqrb*sigsigKb(0)*diff_b(jcharge);
+        grad_alpha_a(0,jcharge) = (sph_mass_s_b/(sigma_lab_a*Omega_a))*( alpha_vec_b(jcharge) - alpha_vec_a(jcharge) )*gradKkin(0);
       }
       for(int icharge=0; icharge<3; ++icharge){
         Kokkos::atomic_add(&device_hydro_vector(particle_a, hydro_info::div_qa, icharge), div_qa(icharge));
@@ -2538,7 +2956,7 @@ void SPHWorkstation<1, EoM_cartesian>::smooth_all_particle_gradients(double time
   auto range_policy = Kokkos::RangePolicy<ExecutionSpace>(0, systemPtr->cabana_particles.size());
   Cabana::neighbor_parallel_for(range_policy, smooth_gradients,
                                  systemPtr->neighbour_list, Cabana::FirstNeighborsTag(),
-                                 Cabana::TeamOpTag(), "smooth_gradients_kernel");
+                                 Cabana::SerialOpTag(), "smooth_gradients_kernel");
   Kokkos::fence();
   return;
 }

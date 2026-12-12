@@ -11,6 +11,8 @@ the code, and `delta_submit.sh` runs them on Delta.
 | `pbpb_2d` | a reference run: Pb+Pb 5.02 TeV, 2+1D, TRENTo+ICCING, B/S/Q, Houston EoS | GitHub, Delta |
 | `auau77_3d` | a reference run: Au+Au 7.7 GeV, 3+1D, freeze-in initial condition, AMPT parton sources, bh_new_1000 EoS (inputs: Zenodo record 24532535) | GitHub, Delta |
 | `gubser_cartesian` | nothing: the initial condition of `gubser_bsq` in Cartesian coordinates, capped runs only | GitHub, Delta |
+| `gubser_adaptive_wvt` | nothing: the initial condition of `gubser_bsq` on a WVT glass, adaptive smoothing lengths (per-particle search), capped runs only | GitHub, Delta |
+| `gubser_adaptive_gradh` | nothing: the initial condition of `gubser_bsq` with adaptive smoothing lengths and grad-h terms, quintic spline, Shepard correction, capped runs only | GitHub, Delta |
 
 `checks.yaml` describes each check and its inputs, with their SHA-256.
 

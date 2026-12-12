@@ -47,6 +47,34 @@ gubser_cartesian:
       repo: ../gubser_bsq/initial_condition.dat.xz
   capped_steps: 1
 
+gubser_adaptive_wvt:
+  kind: run
+  dimension: 2
+  github: true
+  description: >-
+    The initial condition of gubser_bsq resampled onto a WVT glass of 4,000 particles and
+    evolved with adaptive smoothing lengths (per-particle neighbour search, symmetrized
+    gradients). It exists so that these paths run; it has no reference.
+  inputs:
+    initial_condition:
+      sha256: 0bf671c7feb4666077b057aecc701521f91c679742a4ff9bb7b9a7cdae39cdc8
+      repo: ../gubser_bsq/initial_condition.dat.xz
+  capped_steps: 2
+
+gubser_adaptive_gradh:
+  kind: run
+  dimension: 2
+  github: true
+  description: >-
+    The initial condition of gubser_bsq evolved with adaptive smoothing lengths and grad-h
+    terms (Verlet backend), the quintic spline kernel and the Shepard correction. It exists
+    so that these paths run; it has no reference.
+  inputs:
+    initial_condition:
+      sha256: 0bf671c7feb4666077b057aecc701521f91c679742a4ff9bb7b9a7cdae39cdc8
+      repo: ../gubser_bsq/initial_condition.dat.xz
+  capped_steps: 2
+
 pbpb_2d:
   kind: surface
   dimension: 2

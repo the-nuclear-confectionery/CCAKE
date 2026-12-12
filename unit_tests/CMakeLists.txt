@@ -99,6 +99,27 @@ ccake_add_unit_test(source_test OWN_MAIN src)
 ccake_add_unit_test(transport_coefficients_test OWN_MAIN src)
 ccake_add_unit_test(eom_cartesian_test OWN_MAIN src)
 ccake_add_unit_test(jets_test OWN_MAIN src)
+ccake_add_unit_test(variable_h_test OWN_MAIN src)
+ccake_add_unit_test(wvt_glass_test OWN_MAIN src)
+
+# The WVT glass must not depend on the number of threads: the same glass is written
+# with 1 and with 4 threads and the two files are compared.
+set(_wvt_dir ${CMAKE_CURRENT_BINARY_DIR}/work/wvt_glass_threads)
+file(MAKE_DIRECTORY ${_wvt_dir})
+foreach(_threads 1 4)
+  add_test(NAME WvtGlassThreads.write_with_${_threads}_threads
+           COMMAND wvt_glass_test --gtest_filter=WvtGlassThreads.*
+           WORKING_DIRECTORY ${_wvt_dir})
+  set_tests_properties(WvtGlassThreads.write_with_${_threads}_threads PROPERTIES
+    LABELS unit RESOURCE_LOCK wvt_glass_threads   # no TIMEOUT: the run's --timeout applies
+    ENVIRONMENT "OMP_NUM_THREADS=${_threads};CCAKE_WVT_GLASS_OUT=glass_${_threads}_threads.dat"
+    FIXTURES_SETUP wvt_glass_threads)
+endforeach()
+add_test(NAME WvtGlassThreads.same_glass_with_1_and_4_threads
+         COMMAND ${CMAKE_COMMAND} -E compare_files glass_1_threads.dat glass_4_threads.dat
+         WORKING_DIRECTORY ${_wvt_dir})
+set_tests_properties(WvtGlassThreads.same_glass_with_1_and_4_threads PROPERTIES
+  LABELS unit FIXTURES_REQUIRED wvt_glass_threads)
 
 # eom_default_test.cpp ends with a regression snapshot of the viscous time
 # derivatives: read the comment there before changing the equations of motion.

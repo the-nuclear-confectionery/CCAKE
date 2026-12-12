@@ -510,3 +510,134 @@ TEST( FactorizedKernel3D, IntegratesToOne )
   }
   EXPECT_TRUE(kernel_reference::close(sum, 1.));
 }
+
+//------------------------------------------------------------------------------
+// The kernel family (cubic, quintic, Wendland C2/C4/C6) of the variable smoothing
+// length. Every kernel is a polynomial in q = r/h on each unit interval of q, so an
+// 8-point Gauss-Legendre rule per interval integrates W and r dW/dr times the radial
+// measure exactly (degree <= 15): the checks below hold to round-off.
+//------------------------------------------------------------------------------
+namespace {
+
+using ccake::KernelType;
+using ccake::SPHkernel;
+
+const std::vector<KernelType> kernel_family = {
+  KernelType::CUBIC, KernelType::QUINTIC,
+  KernelType::WENDLAND_C2, KernelType::WENDLAND_C4, KernelType::WENDLAND_C6};
+
+const double gl_node[8] = {-0.9602898564975363, -0.7966664774136267, -0.5255324099163290,
+                           -0.1834346424956498,  0.1834346424956498,  0.5255324099163290,
+                            0.7966664774136267,  0.9602898564975363};
+const double gl_weight[8] = {0.1012285362903763, 0.2223810344533745, 0.3137066458778873,
+                             0.3626837833783620, 0.3626837833783620, 0.3137066458778873,
+                             0.2223810344533745, 0.1012285362903763};
+
+/// Measure of the shell at radius r in D dimensions (2 points in 1D).
+template<unsigned D> double shell(double r){
+  return D == 1 ? 2. : D == 2 ? 2.*M_PI*r : 4.*M_PI*r*r;
+}
+
+/// \int_0^{support h} f(r) shell(r) dr, piecewise on the intervals [k h, (k+1) h].
+template<unsigned D, class F> double radial_integral(F f, double h, KernelType kt){
+  double sum = 0.;
+  const int pieces = static_cast<int>(SPHkernel<D>::support(kt));
+  for (int k = 0; k < pieces; ++k){
+    const double mid = (k + 0.5)*h, half = 0.5*h;
+    for (int i = 0; i < 8; ++i){
+      const double r = mid + half*gl_node[i];
+      sum += half*gl_weight[i]*f(r)*shell<D>(r);
+    }
+  }
+  return sum;
+}
+
+/// dW/dr from the gradient along the first axis.
+template<unsigned D> double dW_dr(double r, double h, KernelType kt){
+  double rel[3] = {r, 0., 0.}, grad[3] = {0., 0., 0.};
+  SPHkernel<D>::gradKernel(rel, r, h, grad, kt);
+  return grad[0];
+}
+
+bool round_off_close(double a, double b){
+  return std::fabs(a - b) <= 1e-12*std::max(1., std::max(std::fabs(a), std::fabs(b)));
+}
+
+template<unsigned D> void check_normalization(){
+  for (KernelType kt : kernel_family){
+    SCOPED_TRACE("D = " + std::to_string(D) + ", kernel " + std::to_string(static_cast<int>(kt)));
+    for (double h : {1., 0.37}){
+      const double integral = radial_integral<D>([&](double r){ return SPHkernel<D>::kernel(r, h, kt); }, h, kt);
+      EXPECT_TRUE(round_off_close(integral, 1.)) << "integral of W = " << integral << " (h = " << h << ")";
+      // \int r dW/dr d^Dx = -D \int W d^Dx (integration by parts; W vanishes at the support)
+      const double moment = radial_integral<D>([&](double r){ return r*dW_dr<D>(r, h, kt); }, h, kt);
+      EXPECT_TRUE(round_off_close(moment, -static_cast<double>(D))) << "integral of r dW/dr = " << moment;
+    }
+  }
+}
+
+template<unsigned D> void check_support(){
+  for (KernelType kt : kernel_family){
+    SCOPED_TRACE("D = " + std::to_string(D) + ", kernel " + std::to_string(static_cast<int>(kt)));
+    const double h = 0.7, edge = SPHkernel<D>::support(kt)*h;
+    EXPECT_EQ(SPHkernel<D>::support(kt), kt == KernelType::QUINTIC ? 3. : 2.);
+    // beyond the support: exactly zero
+    for (double r : {edge*(1. + 1e-12), 2.*edge}){
+      EXPECT_EQ(SPHkernel<D>::kernel(r, h, kt), 0.);
+      EXPECT_EQ(dW_dr<D>(r, h, kt), 0.);
+      EXPECT_EQ(SPHkernel<D>::dWdh(r, h, kt), 0.);
+    }
+    // at the support itself r/h is support*h/h, which can come out one ulp below the
+    // support (2.1/0.7 < 3): then W is a power of that ulp, negligible but not zero
+    const double peak = SPHkernel<D>::kernel(0., h, kt);
+    EXPECT_LE(std::fabs(SPHkernel<D>::kernel(edge, h, kt)), 1e-12*peak);
+    EXPECT_LE(std::fabs(dW_dr<D>(edge, h, kt)), 1e-12*peak/h);
+    EXPECT_LE(std::fabs(SPHkernel<D>::dWdh(edge, h, kt)), 1e-12*peak/h);
+    EXPECT_GT(SPHkernel<D>::kernel(0.999*edge, h, kt), 0.);
+  }
+}
+
+/// W(r, h) = h^-D f(r/h), so dW/dh = -(D W + r dW/dr)/h at every r.
+template<unsigned D> void check_dWdh(){
+  for (KernelType kt : kernel_family){
+    SCOPED_TRACE("D = " + std::to_string(D) + ", kernel " + std::to_string(static_cast<int>(kt)));
+    for (double h : {1., 0.45})
+      for (double q : {0., 0.3, 0.999, 1.2, 1.9, 2.5}){
+        const double r = q*h;
+        if (q >= SPHkernel<D>::support(kt)) continue;
+        const double expected = -(D*SPHkernel<D>::kernel(r, h, kt) + r*dW_dr<D>(r, h, kt))/h;
+        EXPECT_TRUE(round_off_close(SPHkernel<D>::dWdh(r, h, kt), expected))
+          << "q = " << q << ", h = " << h << ": dW/dh = " << SPHkernel<D>::dWdh(r, h, kt)
+          << ", -(D W + r dW/dr)/h = " << expected;
+      }
+  }
+}
+
+} // namespace
+
+TEST( KernelFamily, every_kernel_is_normalized_in_1D_2D_3D ){
+  check_normalization<1>(); check_normalization<2>(); check_normalization<3>();
+}
+
+TEST( KernelFamily, kernel_gradient_and_dWdh_vanish_at_the_support ){
+  check_support<1>(); check_support<2>(); check_support<3>();
+}
+
+TEST( KernelFamily, dWdh_is_the_scaling_derivative ){
+  check_dWdh<1>(); check_dWdh<2>(); check_dWdh<3>();
+}
+
+/// The factorized 3+1D form: hT dW/dhT + hEta dW/dhEta of W = W_2D(r_perp, hT) W_1D(deta, hEta).
+TEST( KernelFamily, factorized_dWdh_is_the_sum_of_the_two_scaling_derivatives ){
+  const double r1[3] = {0.3, -0.2, 0.15}, r2[3] = {-0.1, 0.25, -0.05};
+  const double hT = 0.6, hEta = 0.3;
+  for (KernelType kt : kernel_family){
+    const double r_perp = std::hypot(r1[0]-r2[0], r1[1]-r2[1]), deta = std::fabs(r1[2]-r2[2]);
+    const double W2 = SPHkernel<2>::kernel(r_perp, hT, kt), W1 = SPHkernel<1>::kernel(deta, hEta, kt);
+    const double expected = hT*SPHkernel<2>::dWdh(r_perp, hT, kt)*W1 + hEta*W2*SPHkernel<1>::dWdh(deta, hEta, kt);
+    EXPECT_TRUE(round_off_close(SPHkernel<3>::dWdh(r1, r2, hT, hEta, kt), expected));
+    // and in 2D the two-length form is the isotropic one
+    EXPECT_TRUE(round_off_close(SPHkernel<2>::dWdh(r1, r2, hT, hEta, kt),
+                                hT*SPHkernel<2>::dWdh(SPHkernel<2>::distance(r1, r2), hT, kt)));
+  }
+}

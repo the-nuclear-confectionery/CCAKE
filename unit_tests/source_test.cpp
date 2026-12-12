@@ -35,6 +35,7 @@
 #include "source.h"
 #include "sph_workstation.h"
 #include "system_state.h"
+#include "kernel_reference.h"
 
 namespace cc = ccake;
 
@@ -146,6 +147,7 @@ std::shared_ptr<cc::SystemState<D>> lattice(std::shared_ptr<Settings> settingsPt
     }
     sysPtr->n_particles = total;
     sysPtr->t = S::tau;
+    kernel_reference::seed_smoothing_lengths(*sysPtr, *settingsPtr);
     sysPtr->allocate_cabana_particles();
     // sigma_lab = sum_b m_b W(r_a - r_b), by the code's own smoothing
     cc::SPHWorkstation<D, cc::EoM_default> workstation(settingsPtr, sysPtr);

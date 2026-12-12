@@ -28,7 +28,17 @@ namespace ccake
     const double      hEta                    = 0.3;
     const int         rk_order                = 2;
     const std::string kernel_type             = "cubic_spline";
+    const std::string kernel_correction       = "none"; // none | shepard | linear | shepard_linear
     const double      e_cutoff                = 0.15;
+    // adaptive (variable) smoothing length
+    const std::string smoothing_length_mode   = "constant";
+    const std::string neighbor_backend        = "verlet";
+    const std::string variable_h_conservation = "symmetric";
+    const double      eta_h                   = 1.3;
+    const double      eta_h_eta               = 0.0;
+    const int         n_neigh_target          = 20;
+    const double      h_min                   = 0.0;
+    const double      h_max                   = 0.0;
     const bool        buffer_event            = false;
     const bool        circular_buffer         = false;
     const double      padding_thickness       = 0.1;
